@@ -95,6 +95,29 @@ window.ChitRTC = class ChitRTC {
     await this.sendSignal("*", "call-join", { mode });
   }
 
+  findSendableVideoSender(pc) {
+    const activeSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+    if (activeSender) return activeSender;
+    if (typeof pc.getTransceivers === "function") {
+      const tr = pc
+        .getTransceivers()
+        .find(
+          (t) =>
+            t.sender &&
+            t.receiver?.track?.kind === "video" &&
+            (t.direction === "sendrecv" || t.direction === "sendonly")
+        );
+      if (tr) return tr.sender;
+    }
+    return null;
+  }
+
+  async renegotiatePeer(remotePeerId, pc) {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await this.sendSignal(remotePeerId, "call-offer", { sdp: offer });
+  }
+
   async switchToScreen() {
     if (!this.inCall) return this.startCall("screen");
     const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
@@ -104,24 +127,41 @@ window.ChitRTC = class ChitRTC {
     // 替换本地流与所有已建立连接中的视频轨
     const oldVideoTracks = this.localStream ? this.localStream.getVideoTracks() : [];
     oldVideoTracks.forEach((t) => {
+      t.onended = null;
       t.stop();
       this.localStream.removeTrack(t);
     });
     this.localStream.addTrack(newTrack);
 
-    for (const pc of this.callPeers.values()) {
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+    for (const [remotePeerId, pc] of this.callPeers.entries()) {
+      const sender = this.findSendableVideoSender(pc);
       if (sender) {
         await sender.replaceTrack(newTrack);
       } else {
         pc.addTrack(newTrack, this.localStream);
+        await this.renegotiatePeer(remotePeerId, pc);
       }
     }
 
     this.callMode = "screen";
     this.videoMuted = false;
     this.onLocalStream?.(this.localStream, "screen");
+    this.onCallStateChange?.(true, "screen");
     newTrack.onended = () => {
+      if (!this.inCall || !this.localStream) return;
+      if (!this.localStream.getVideoTracks().includes(newTrack)) return;
+
+      this.localStream.removeTrack(newTrack);
+      for (const pc of this.callPeers.values()) {
+        const sender = pc.getSenders().find((s) => s.track === newTrack);
+        if (sender) {
+          sender.replaceTrack(null).catch(() => {});
+        }
+      }
+      this.callMode = "audio";
+      this.videoMuted = true;
+      this.onLocalStream?.(this.localStream, "audio");
+      this.onCallStateChange?.(true, "audio");
       this.onToast?.("已停止屏幕共享");
     };
   }
@@ -192,9 +232,8 @@ window.ChitRTC = class ChitRTC {
     };
 
     pc.ontrack = (e) => {
-      if (e.streams && e.streams[0]) {
-        this.onRemoteStream?.(remotePeerId, e.streams[0]);
-      }
+      const stream = e.streams && e.streams[0] ? e.streams[0] : new MediaStream([e.track]);
+      this.onRemoteStream?.(remotePeerId, stream);
     };
 
     pc.onconnectionstatechange = () => {
@@ -302,6 +341,11 @@ window.ChitRTC = class ChitRTC {
       case "call-offer": {
         if (!this.inCall) return;
         const pc = this.createCallPC(fromPeer);
+        if (pc.signalingState && pc.signalingState !== "stable") {
+          const polite = String(this.getSelfPeerId?.() || "") < String(fromPeer);
+          if (!polite) return;
+          await pc.setLocalDescription({ type: "rollback" });
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -311,7 +355,7 @@ window.ChitRTC = class ChitRTC {
 
       case "call-answer": {
         const pc = this.callPeers.get(fromPeer);
-        if (pc && data.sdp) {
+        if (pc && data.sdp && (!pc.signalingState || pc.signalingState === "have-local-offer")) {
           await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
         }
         break;

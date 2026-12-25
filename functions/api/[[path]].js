@@ -29,6 +29,7 @@ async function ensureSchema(db) {
         room_id TEXT PRIMARY KEY,
         is_private INTEGER NOT NULL DEFAULT 0,
         pass_check TEXT,
+        cleared_at INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       )
     `),
@@ -73,6 +74,20 @@ async function ensureSchema(db) {
       CREATE INDEX IF NOT EXISTS idx_signals_target ON signals (room_id, to_peer, id)
     `),
   ]);
+
+  // 兼容已部署的旧版 D1 数据库，自动补齐 cleared_at 字段
+  const cols = await db.prepare("PRAGMA table_info(rooms)").all();
+  const hasClearedAt = (cols.results || []).some((c) => c.name === "cleared_at");
+  if (!hasClearedAt) {
+    try {
+      await db
+        .prepare("ALTER TABLE rooms ADD COLUMN cleared_at INTEGER NOT NULL DEFAULT 0")
+        .run();
+    } catch (err) {
+      if (!String(err?.message || "").includes("duplicate column")) throw err;
+    }
+  }
+
   schemaReady = true;
 }
 
@@ -96,7 +111,7 @@ async function readJsonBody(request) {
 
 async function verifyRoomAccess(db, roomId, passCheck) {
   const room = await db
-    .prepare("SELECT room_id, is_private, pass_check FROM rooms WHERE room_id = ?")
+    .prepare("SELECT room_id, is_private, pass_check, cleared_at FROM rooms WHERE room_id = ?")
     .bind(roomId)
     .first();
 
@@ -196,20 +211,23 @@ export async function onRequest(context) {
       await cleanupStale(db, roomId, now);
 
       const existing = await db
-        .prepare("SELECT room_id, is_private, pass_check FROM rooms WHERE room_id = ?")
+        .prepare("SELECT room_id, is_private, pass_check, cleared_at FROM rooms WHERE room_id = ?")
         .bind(roomId)
         .first();
 
       let created = false;
+      let roomIsPrivate = isPrivate === 1;
+      const clearedAt = existing?.cleared_at || 0;
       if (!existing) {
         if (isPrivate && !passCheck) {
           return json({ error: "私密房间必须设置密码" }, 400);
         }
         await db
-          .prepare("INSERT INTO rooms (room_id, is_private, pass_check, updated_at) VALUES (?, ?, ?, ?)")
+          .prepare("INSERT INTO rooms (room_id, is_private, pass_check, cleared_at, updated_at) VALUES (?, ?, ?, 0, ?)")
           .bind(roomId, isPrivate, isPrivate ? passCheck : null, now)
           .run();
         created = true;
+        roomIsPrivate = isPrivate === 1;
       } else {
         // 如果已有房间且当前没人在线，允许原加密模式匹配；如果有人在线或房间已存在，严格校验类型与密码
         if (existing.is_private === 1) {
@@ -219,7 +237,11 @@ export async function onRequest(context) {
           if (existing.pass_check !== passCheck) {
             return json({ error: "房间密码错误，请核对后重试", wrongPassword: true }, 403);
           }
+          roomIsPrivate = true;
         } else if (isPrivate === 1) {
+          if (!passCheck) {
+            return json({ error: "私密房间必须设置密码" }, 400);
+          }
           // 房间原本是公开房间，检查是否已无人且无消息，若空则允许升级为私密房间
           const peerCnt = await db.prepare("SELECT COUNT(*) as cnt FROM peers WHERE room_id = ?").bind(roomId).first();
           const msgCnt = await db.prepare("SELECT COUNT(*) as cnt FROM messages WHERE room_id = ?").bind(roomId).first();
@@ -228,9 +250,12 @@ export async function onRequest(context) {
               .prepare("UPDATE rooms SET is_private = 1, pass_check = ?, updated_at = ? WHERE room_id = ?")
               .bind(passCheck, now, roomId)
               .run();
+            roomIsPrivate = true;
           } else {
             return json({ error: "该房间当前为公开房间，请以公开模式加入或更换房间名" }, 409);
           }
+        } else {
+          roomIsPrivate = false;
         }
       }
 
@@ -263,7 +288,8 @@ export async function onRequest(context) {
         ok: true,
         created,
         roomId,
-        isPrivate: existing ? existing.is_private === 1 : isPrivate === 1,
+        isPrivate: roomIsPrivate,
+        clearedAt,
         peers: peers.results || [],
         messages: messages.results || [],
         serverTime: now,
@@ -333,6 +359,7 @@ export async function onRequest(context) {
 
       return json({
         ok: true,
+        clearedAt: auth.room.cleared_at || 0,
         peers: peersRes.results || [],
         messages: msgsRes.results || [],
         signals,
@@ -437,8 +464,12 @@ export async function onRequest(context) {
       const auth = await verifyRoomAccess(db, roomId, passCheck);
       if (!auth.ok) return json({ error: auth.error }, auth.status);
 
-      await db.prepare("DELETE FROM messages WHERE room_id = ?").bind(roomId).run();
-      return json({ ok: true });
+      const clearedAt = Math.max(now, (auth.room.cleared_at || 0) + 1);
+      await db.batch([
+        db.prepare("DELETE FROM messages WHERE room_id = ?").bind(roomId),
+        db.prepare("UPDATE rooms SET cleared_at = ?, updated_at = ? WHERE room_id = ?").bind(clearedAt, now, roomId),
+      ]);
+      return json({ ok: true, clearedAt });
     }
 
     return json({ error: "未找到 API 路由" }, 404);

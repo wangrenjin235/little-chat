@@ -28,6 +28,7 @@
     passCheck: "",
     aesKey: null,
     lastMsgId: 0,
+    clearedAt: 0,
     seenMsgIds: new Set(),
     seenSignalIds: new Set(),
     peers: [],
@@ -398,10 +399,11 @@
       state.nickname = nickname;
       state.roomId = res.roomId;
       state.isPrivate = res.isPrivate;
-      state.password = isPrivate ? password : "";
+      state.password = res.isPrivate ? password : "";
       state.passCheck = passCheck;
       state.aesKey = aesKey;
       state.lastMsgId = 0;
+      state.clearedAt = Number(res.clearedAt) || 0;
       state.seenMsgIds.clear();
       state.seenSignalIds.clear();
       state.unreadWhileScrolledUp = 0;
@@ -472,8 +474,17 @@
     if (btn) btn.addEventListener("click", openInviteModal);
   }
 
+  function clearLocalMessages(showEmpty = true) {
+    $("messageList").innerHTML = "";
+    state.seenMsgIds.clear();
+    state.unreadWhileScrolledUp = 0;
+    $("scrollBottomBtn").classList.add("hidden");
+    if (showEmpty) renderEmptyHint();
+  }
+
   async function leaveRoom() {
     state.inRoom = false;
+    state.clearedAt = 0;
     clearTimeout(state.syncTimer);
     togglePeersDrawer(false);
     toggleMobileDrawer(false);
@@ -828,7 +839,16 @@
         setConnState(true);
         renderPeers(res.peers || []);
 
-        if (res.messages && res.messages.length > 0) {
+        const serverClearedAt = Number(res.clearedAt) || 0;
+        const hasNewMessages = Boolean(res.messages && res.messages.length > 0);
+
+        if (serverClearedAt > state.clearedAt) {
+          state.clearedAt = serverClearedAt;
+          clearLocalMessages(!hasNewMessages);
+          showToast("🔥 房间聊天记录已被清空");
+        }
+
+        if (hasNewMessages && serverClearedAt >= state.clearedAt) {
           await appendServerMessages(res.messages, true);
         }
 
@@ -886,12 +906,22 @@
         const tile = document.getElementById(`vtile-${peerId}`);
         if (tile) tile.remove();
       },
-      onCallStateChange: (active) => {
+      onCallStateChange: (active, mode) => {
+        const curMode = mode || rtc?.callMode;
         $("callDock").classList.toggle("hidden", !active);
-        if (!active) $("videoGrid").innerHTML = "";
-        $("audioCallBtn").classList.toggle("active", active && rtc?.callMode === "audio");
-        $("videoCallBtn").classList.toggle("active", active && rtc?.callMode === "video");
-        $("screenShareBtn").classList.toggle("active", active && rtc?.callMode === "screen");
+        if (!active) {
+          $("videoGrid").innerHTML = "";
+          $("muteAudioBtn").textContent = "🎙 静音";
+          $("muteAudioBtn").classList.remove("off");
+          $("toggleCamBtn").textContent = "📷 摄像头";
+          $("toggleCamBtn").classList.remove("off");
+        } else if (curMode === "screen") {
+          $("toggleCamBtn").textContent = "📷 摄像头";
+          $("toggleCamBtn").classList.remove("off");
+        }
+        $("audioCallBtn").classList.toggle("active", active && curMode === "audio");
+        $("videoCallBtn").classList.toggle("active", active && curMode === "video");
+        $("screenShareBtn").classList.toggle("active", active && curMode === "screen");
       },
       onFileProgress: (msg) => {
         const el = $("transferStatus");
@@ -938,6 +968,7 @@
     const video = tile.querySelector("video");
     video.muted = muted;
     video.srcObject = stream;
+    video.play?.().catch(() => {});
     tile.querySelector(".video-label").textContent = label;
   }
 
@@ -1085,11 +1116,10 @@
     $("clearRoomBtn").addEventListener("click", async () => {
       if (!confirm("确定要清空当前房间服务器上的所有聊天记录吗？此操作不可撤销。")) return;
       try {
-        await api("clear", { roomId: state.roomId, passCheck: state.passCheck });
-        $("messageList").innerHTML = "";
-        state.seenMsgIds.clear();
+        const res = await api("clear", { roomId: state.roomId, passCheck: state.passCheck });
+        state.clearedAt = Number(res.clearedAt) || Math.max(Date.now(), state.clearedAt + 1);
+        clearLocalMessages(true);
         togglePeersDrawer(false);
-        renderEmptyHint();
         showToast("🔥 房间历史记录已焚毁");
       } catch (err) {
         showToast(`清空失败: ${err.message}`);
