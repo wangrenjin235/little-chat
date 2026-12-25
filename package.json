@@ -1,0 +1,34 @@
+{
+  "name": "little-chat",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc --noEmit && tsc -p tsconfig.functions.json --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.3",
+    "highlight.js": "^11.11.1",
+    "lucide-vue-next": "^0.469.0",
+    "marked": "^15.0.6",
+    "pinia": "^2.3.0",
+    "qrcode": "^1.5.4",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250129.0",
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/dompurify": "^3.2.0",
+    "@types/qrcode": "^1.5.5",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "happy-dom": "^16.7.3",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7",
+    "vue-tsc": "^2.2.0"
+  }
+}
