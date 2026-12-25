@@ -91,8 +91,8 @@ markedInstance.use({
           href: cleanUrl,
         };
       },
-      renderer(token: { href?: string }) {
-        const safeHref = escapeHtml(token.href || "");
+      renderer(token) {
+        const safeHref = escapeHtml(String((token as { href?: string }).href || ""));
         return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${safeHref}</a>`;
       },
     },
