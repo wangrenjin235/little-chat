@@ -1,9 +1,9 @@
 export const ROOM_ID_RE = /^[a-zA-Z0-9_\u4e00-\u9fa5-]{1,48}$/;
 
-export const MAX_PAYLOAD_BYTES = 2_600_000; // ~2.5MB UTF-8 bytes
-export const MAX_ENCRYPTED_FILE_BYTES = 1.5 * 1024 * 1024;
+export const MAX_PAYLOAD_BYTES = 1_900_000; // 安全低于 Cloudflare D1 单行 2MB 上限
+export const MAX_ENCRYPTED_FILE_BYTES = 1_000_000; // 1MB 原文件 -> ~1.78MB 双重 Base64 密文
 export const MAX_IMAGE_INPUT_BYTES = 12 * 1024 * 1024;
-export const MAX_IMAGE_DATAURL_CHARS = 2_200_000;
+export const MAX_IMAGE_DATAURL_CHARS = 1_380_000; // 加密后约 1.84MB < 1.9MB
 export const MAX_AUDIO_DURATION_SEC = 60;
 
 export const ALLOWED_TTL_HOURS = [1, 6, 24] as const;
@@ -141,6 +141,7 @@ export interface JoinResponse {
   isPrivate: boolean;
   ttlHours: TtlHours;
   clearedAt: number;
+  peerToken: string;
   peers: PeerRow[];
   messages: MessageRow[];
   serverTime: number;
@@ -149,6 +150,7 @@ export interface JoinResponse {
 export interface SyncRequest {
   roomId: string;
   peerId: string;
+  peerToken?: string;
   nickname: string;
   passCheck?: string;
   afterId: number;
@@ -169,6 +171,7 @@ export interface SyncResponse {
 export interface PostMessageRequest {
   roomId: string;
   peerId: string;
+  peerToken?: string;
   senderName: string;
   passCheck?: string;
   msgType: Exclude<MsgType, "recall" | "recalled">;
@@ -184,6 +187,7 @@ export interface PostMessageResponse {
 export interface RecallRequest {
   roomId: string;
   peerId: string;
+  peerToken?: string;
   senderName: string;
   passCheck?: string;
   targetId: number;
@@ -199,6 +203,7 @@ export interface RecallResponse {
 export interface SignalRequest {
   roomId: string;
   fromPeer: string;
+  peerToken?: string;
   toPeer: string;
   passCheck?: string;
   signalType: string;
@@ -219,6 +224,7 @@ export interface ClearResponse {
 export interface LeaveRequest {
   roomId: string;
   peerId: string;
+  peerToken?: string;
   passCheck?: string;
 }
 

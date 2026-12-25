@@ -1,4 +1,5 @@
 import { MAX_PAYLOAD_BYTES, ROOM_ID_RE, type TtlHours, normalizeTtlHours } from "../../shared/protocol";
+import { checkRateLimit, recordRateLimitFailure } from "./db";
 
 const utf8Encoder = new TextEncoder();
 
@@ -39,9 +40,13 @@ export function validateRoomId(roomId: unknown): string {
 }
 
 export async function readJsonBody<T = Record<string, unknown>>(request: Request): Promise<T> {
+  const contentLength = Number(request.headers.get("Content-Length") || 0);
+  if (contentLength > MAX_PAYLOAD_BYTES) {
+    throw new HttpError("单条内容超过大小限制（约 1.8MB），大文件请使用 P2P 直传", 413);
+  }
   const text = await request.text();
   if (utf8Encoder.encode(text).length > MAX_PAYLOAD_BYTES) {
-    throw new HttpError("单条内容超过大小限制（约 2.5MB），大文件请使用 P2P 直传", 413);
+    throw new HttpError("单条内容超过大小限制（约 1.8MB），大文件请使用 P2P 直传", 413);
   }
   try {
     return JSON.parse(text || "{}") as T;
@@ -61,11 +66,24 @@ export function getClientIp(request: Request): string {
 export async function verifyRoomAccess(
   db: D1Database,
   roomId: string,
-  passCheck: string
+  passCheck: string,
+  rateLimitCtx?: { key: string; now: number }
 ): Promise<
   | { ok: true; room: RoomRecord & { ttlHours: TtlHours } }
-  | { ok: false; status: number; error: string }
+  | { ok: false; status: number; error: string; retryAfterSec?: number }
 > {
+  if (rateLimitCtx) {
+    const rl = await checkRateLimit(db, rateLimitCtx.key, rateLimitCtx.now);
+    if (rl.blocked) {
+      return {
+        ok: false,
+        status: 429,
+        error: `密码错误次数过多，请 ${rl.retryAfterSec} 秒后再试`,
+        retryAfterSec: rl.retryAfterSec,
+      };
+    }
+  }
+
   const room = await db
     .prepare(
       "SELECT room_id, is_private, pass_check, ttl_hours, cleared_at, updated_at FROM rooms WHERE room_id = ?"
@@ -77,6 +95,9 @@ export async function verifyRoomAccess(
     return { ok: false, status: 404, error: "房间不存在或已被销毁" };
   }
   if (room.is_private === 1 && room.pass_check !== (passCheck || "")) {
+    if (rateLimitCtx) {
+      await recordRateLimitFailure(db, rateLimitCtx.key, rateLimitCtx.now);
+    }
     return { ok: false, status: 403, error: "房间密码错误" };
   }
   return {
@@ -86,4 +107,18 @@ export async function verifyRoomAccess(
       ttlHours: normalizeTtlHours(room.ttl_hours),
     },
   };
+}
+
+export async function verifyPeerToken(
+  db: D1Database,
+  roomId: string,
+  peerId: string,
+  peerToken: string
+): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT peer_token FROM peers WHERE room_id = ? AND peer_id = ?")
+    .bind(roomId, peerId)
+    .first<{ peer_token: string | null }>();
+  if (!row || !row.peer_token) return true;
+  return row.peer_token === peerToken;
 }

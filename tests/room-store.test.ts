@@ -242,4 +242,129 @@ describe("room store and adaptive sync", () => {
 
     expect(room.messages.some((m) => m.text === "ghost")).toBe(false);
   });
+
+  test("sending a message does NOT advance lastMsgId past unseen concurrent messages from other peers", async () => {
+    const room = useRoomStore();
+    await room.joinRoom({
+      roomId: "concurrent-room",
+      nickname: "Alice",
+      isPrivate: false,
+      password: "",
+      ttlHours: 24,
+      autoStartSync: false,
+    });
+    expect(room.lastMsgId).toBe(0);
+
+    // Bob inserts message directly in DB (id = 1) while Alice hasn't synced yet
+    const bobJoin = await onRequest({
+      request: new Request("https://chat.example.com/api/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roomId: "concurrent-room", peerId: "p_bob", nickname: "Bob", isPrivate: false }),
+      }),
+      env: { DB: d1 as unknown as D1Database },
+    } as Parameters<typeof onRequest>[0]);
+    const bobJoinData = (await bobJoin.json()) as { peerToken?: string };
+
+    await onRequest({
+      request: new Request("https://chat.example.com/api/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          roomId: "concurrent-room",
+          peerId: "p_bob",
+          peerToken: bobJoinData.peerToken,
+          senderName: "Bob",
+          msgType: "text",
+          payload: JSON.stringify({ text: "Bob concurrent msg" }),
+          encrypted: 0,
+        }),
+      }),
+      env: { DB: d1 as unknown as D1Database },
+    } as Parameters<typeof onRequest>[0]);
+
+    // Alice sends her message (gets id = 2)
+    await room.sendText("Alice msg");
+    // lastMsgId MUST remain 0 so next sync fetches Bob's id = 1!
+    expect(room.lastMsgId).toBe(0);
+
+    // Trigger sync -> Alice receives Bob's message (id = 1) and does not duplicate her own (id = 2)
+    await room.runSyncOnceForTest();
+    expect(room.messages.some((m) => m.text === "Bob concurrent msg")).toBe(true);
+    expect(room.messages.filter((m) => m.text === "Alice msg")).toHaveLength(1);
+    expect(room.lastMsgId).toBe(2);
+  });
+
+  test("ignores failed signal decryption, guards in-flight sync across leaveRoom, and clears URL room query on leave", async () => {
+    const room = useRoomStore();
+    await room.joinRoom({
+      roomId: "epoch-room",
+      nickname: "Alice",
+      isPrivate: true,
+      password: "PasswordEpoch1",
+      ttlHours: 24,
+      autoStartSync: false,
+    });
+
+    // Corrupted encrypted signal must decrypt to null (dropped, not {})
+    const badDecrypted = await room.decryptSignalPayload({
+      id: 1,
+      from_peer: "p_x",
+      to_peer: "*",
+      signal_type: "call-leave",
+      payload: JSON.stringify({ iv: "AAAA", ct: "corrupted" }),
+      encrypted: 1,
+      created_at: Date.now(),
+    });
+    expect(badDecrypted).toBeNull();
+
+    // Leave room clears ?room and ?private from URL so Lobby doesn't falsely show invite banner
+    replacedUrls.length = 0;
+    (globalThis.location as { href: string }).href = "https://chat.example.com/?room=epoch-room&private=1";
+    await room.leaveRoom();
+    expect(replacedUrls.some((u) => !u.includes("room="))).toBe(true);
+
+    // Late sync response from left room must not repopulate messages
+    await room.applySyncResponse({
+      ok: true,
+      clearedAt: 9999,
+      ttlHours: 24,
+      peers: [{ peer_id: "p_x", nickname: "Ghost", typing_until: 0, in_call: 0 }],
+      messages: [
+        {
+          id: 7,
+          peer_id: "p_x",
+          sender_name: "Ghost",
+          msg_type: "text",
+          payload: JSON.stringify({ text: "leaked" }),
+          encrypted: 0,
+          created_at: Date.now(),
+        },
+      ],
+      signals: [],
+      serverTime: Date.now(),
+    });
+    expect(room.messages).toHaveLength(0);
+  });
+
+  test("sendPendingAttachments retains unsent attachments when an earlier upload fails", async () => {
+    const room = useRoomStore();
+    await room.joinRoom({
+      roomId: "attach-keep",
+      nickname: "Alice",
+      isPrivate: false,
+      password: "",
+      ttlHours: 24,
+      autoStartSync: false,
+    });
+    // Oversized file (> 1MB) with no other peer online -> P2P fails
+    const big1 = new File([new Uint8Array(1_200_000)], "big1.bin", { type: "application/octet-stream" });
+    const small2 = new File(["ok"], "small2.txt", { type: "text/plain" });
+    room.addPendingFiles([big1, small2]);
+    expect(room.pendingAttachments).toHaveLength(2);
+
+    const ok = await room.sendPendingAttachments("caption text");
+    expect(ok).toBe(false);
+    expect(room.pendingAttachments).toHaveLength(2);
+  });
 });

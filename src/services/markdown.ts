@@ -142,11 +142,35 @@ export function renderMarkdownSafe(raw: string): string {
   const input = String(raw || "");
   const rendered = markedInstance.parse(input, { async: false }) as string;
   const purifier = getPurifier();
-  if (!purifier) return rendered.trim();
+  // Fail closed if DOMPurify cannot initialize in current runtime
+  if (!purifier) return escapeHtml(input);
   const sanitized = purifier.sanitize(rendered, {
     USE_PROFILES: { html: true },
     ADD_ATTR: ["target", "rel", "data-code-copy"],
     FORBID_TAGS: ["style", "iframe", "object", "embed", "form", "input", "textarea"],
   });
   return sanitized.trim();
+}
+
+const UNSAFE_DATA_MIME_RE =
+  /^data:\s*(text\/html|image\/svg\+xml|application\/xhtml\+xml|text\/javascript|application\/javascript)/i;
+
+export function isSafeMediaUrl(
+  url: string | undefined | null,
+  kind: "image" | "audio" | "file"
+): boolean {
+  if (!url || typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/^blob:/i.test(trimmed)) return true;
+  if (!/^data:/i.test(trimmed)) return false;
+  if (UNSAFE_DATA_MIME_RE.test(trimmed)) return false;
+
+  if (kind === "image") {
+    return /^data:image\/(png|jpeg|jpg|gif|webp|avif|bmp);base64,/i.test(trimmed);
+  }
+  if (kind === "audio") {
+    return /^data:audio\/[a-z0-9.+-]+(;[^,]*)?,/i.test(trimmed);
+  }
+  return /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+(;[^,]*)?,/i.test(trimmed);
 }

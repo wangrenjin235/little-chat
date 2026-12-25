@@ -56,6 +56,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       CREATE TABLE IF NOT EXISTS peers (
         room_id TEXT NOT NULL,
         peer_id TEXT NOT NULL,
+        peer_token TEXT,
         nickname TEXT NOT NULL,
         typing_until INTEGER NOT NULL DEFAULT 0,
         in_call INTEGER NOT NULL DEFAULT 0,
@@ -111,6 +112,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   // 自动迁移旧版 D1 数据库
   await addColumnIfMissing(db, "rooms", "ttl_hours", "INTEGER NOT NULL DEFAULT 24");
   await addColumnIfMissing(db, "rooms", "cleared_at", "INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing(db, "peers", "peer_token", "TEXT");
   await addColumnIfMissing(db, "signals", "encrypted", "INTEGER NOT NULL DEFAULT 0");
 
   schemaReady = true;
@@ -159,6 +161,7 @@ export async function maybeCleanupGlobal(
 }
 
 export interface StoredPeerState {
+  peer_token?: string | null;
   nickname: string;
   typing_until: number;
   in_call: number;

@@ -71,6 +71,9 @@ export const useCallStore = defineStore("call", () => {
         }
         onActivityCb?.();
       },
+      onTrackStateChange: () => {
+        streamVersion.value++;
+      },
       onFileProgress: (msg, txId) => {
         transferProgress.value = msg;
         activeTransferId.value = msg ? (txId ?? activeTransferId.value) : null;

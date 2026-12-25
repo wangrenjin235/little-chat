@@ -174,6 +174,7 @@ export const useRoomStore = defineStore("room", () => {
   const call = useCallStore();
 
   const peerId = ref(getOrCreatePeerId());
+  const peerToken = ref("");
   const inRoom = ref(false);
   const roomId = ref("");
   const isPrivate = ref(false);
@@ -195,9 +196,12 @@ export const useRoomStore = defineStore("room", () => {
 
   const seenMsgIds = new Set<number>();
   const seenSignalIds = new Set<number>();
+  const recallingIds = new Set<number>();
   let localTempId = -1;
   let toastSeq = 0;
+  let sessionEpoch = 0;
   let syncTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncAbortController: AbortController | null = null;
   let syncInFlight = false;
   let lastActivityAt = Date.now();
   let consecutiveErrors = 0;
@@ -325,13 +329,17 @@ export const useRoomStore = defineStore("room", () => {
     target.reactions = nextReactions;
   }
 
-  async function ingestServerMessages(rows: MessageRow[], notifySound: boolean): Promise<number> {
+  async function ingestServerMessages(
+    rows: MessageRow[],
+    notifySound: boolean,
+    advanceCursor = true
+  ): Promise<number> {
     let addedOtherVisible = 0;
     let lastOtherSender = "";
     let lastOtherPreview = "";
 
     for (const row of rows) {
-      if (row.id > lastMsgId.value) lastMsgId.value = row.id;
+      if (advanceCursor && row.id > lastMsgId.value) lastMsgId.value = row.id;
       if (seenMsgIds.has(row.id)) continue;
       seenMsgIds.add(row.id);
 
@@ -452,6 +460,7 @@ export const useRoomStore = defineStore("room", () => {
     await apiRequest("signal", {
       roomId: roomId.value,
       fromPeer: peerId.value,
+      peerToken: peerToken.value,
       toPeer,
       passCheck: passCheck.value,
       signalType,
@@ -460,9 +469,8 @@ export const useRoomStore = defineStore("room", () => {
     });
   }
 
-  async function decryptSignalPayload(sig: SignalRow): Promise<Record<string, unknown>> {
-    const decoded = await decryptRowPayload<Record<string, unknown>>(sig.payload, sig.encrypted);
-    return decoded || {};
+  async function decryptSignalPayload(sig: SignalRow): Promise<Record<string, unknown> | null> {
+    return decryptRowPayload<Record<string, unknown>>(sig.payload, sig.encrypted);
   }
 
   function appendLocalP2PFile(f: {
@@ -523,17 +531,26 @@ export const useRoomStore = defineStore("room", () => {
       ttlHours: opts.ttlHours,
     });
 
+    sessionEpoch++;
+    if (syncAbortController) {
+      syncAbortController.abort();
+      syncAbortController = null;
+    }
+    syncInFlight = false;
+
     settings.setNickname(cleanNick);
     roomId.value = res.roomId;
     isPrivate.value = res.isPrivate;
     password.value = res.isPrivate ? opts.password : "";
     passCheck.value = derivedPassCheck;
+    peerToken.value = res.peerToken || "";
     aesKey.value = derivedKey;
     ttlHours.value = res.ttlHours;
     clearedAt.value = Number(res.clearedAt) || 0;
     lastMsgId.value = 0;
     seenMsgIds.clear();
     seenSignalIds.clear();
+    recallingIds.clear();
     messages.value = [];
     peers.value = res.peers || [];
     connected.value = true;
@@ -579,7 +596,8 @@ export const useRoomStore = defineStore("room", () => {
     return res;
   }
 
-  async function applySyncResponse(res: SyncResponse) {
+  async function applySyncResponse(res: SyncResponse, expectedEpoch = sessionEpoch) {
+    if (!inRoom.value || expectedEpoch !== sessionEpoch) return;
     connected.value = true;
     consecutiveErrors = 0;
     if (res.ttlHours) ttlHours.value = res.ttlHours;
@@ -596,12 +614,13 @@ export const useRoomStore = defineStore("room", () => {
     }
 
     if (hasNewMessages && serverClearedAt >= clearedAt.value) {
-      await ingestServerMessages(res.messages, true);
+      await ingestServerMessages(res.messages, true, true);
     }
 
     if (res.signals && res.signals.length > 0) {
       markActivity();
       for (const sig of res.signals) {
+        if (!inRoom.value || expectedEpoch !== sessionEpoch) return;
         if (seenSignalIds.has(sig.id)) continue;
         seenSignalIds.add(sig.id);
         if (seenSignalIds.size > 400) {
@@ -609,7 +628,9 @@ export const useRoomStore = defineStore("room", () => {
           if (first !== undefined) seenSignalIds.delete(first);
         }
         const decrypted = await decryptSignalPayload(sig);
-        call.handleIncomingSignal(sig, decrypted).catch(() => {});
+        if (!decrypted) continue;
+        if (!inRoom.value || expectedEpoch !== sessionEpoch) return;
+        await call.handleIncomingSignal(sig, decrypted).catch(() => {});
       }
     }
   }
@@ -622,27 +643,42 @@ export const useRoomStore = defineStore("room", () => {
       return;
     }
 
+    const myEpoch = sessionEpoch;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    syncAbortController = controller;
     syncInFlight = true;
     try {
-      const res = await apiRequest<SyncResponse>("sync", {
-        roomId: roomId.value,
-        peerId: peerId.value,
-        nickname: settings.nickname,
-        passCheck: passCheck.value,
-        afterId: lastMsgId.value,
-        typing: typingActive.value,
-        inCall: call.inCall,
-      });
-      await applySyncResponse(res);
+      const res = await apiRequest<SyncResponse>(
+        "sync",
+        {
+          roomId: roomId.value,
+          peerId: peerId.value,
+          peerToken: peerToken.value,
+          nickname: settings.nickname,
+          passCheck: passCheck.value,
+          afterId: lastMsgId.value,
+          typing: typingActive.value,
+          inCall: call.inCall,
+        },
+        controller?.signal
+      );
+      if (!inRoom.value || myEpoch !== sessionEpoch) return;
+      await applySyncResponse(res, myEpoch);
     } catch (err) {
+      if (!inRoom.value || myEpoch !== sessionEpoch) return;
       connected.value = false;
       consecutiveErrors++;
       if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
         notifyToast(err.message);
       }
     } finally {
-      syncInFlight = false;
-      scheduleNextSync();
+      if (syncAbortController === controller) {
+        syncAbortController = null;
+      }
+      if (myEpoch === sessionEpoch) {
+        syncInFlight = false;
+        scheduleNextSync();
+      }
     }
   }
 
@@ -696,6 +732,7 @@ export const useRoomStore = defineStore("room", () => {
     const res = await apiRequest<PostMessageResponse>("messages", {
       roomId: roomId.value,
       peerId: peerId.value,
+      peerToken: peerToken.value,
       senderName: settings.nickname,
       passCheck: passCheck.value,
       msgType,
@@ -703,7 +740,8 @@ export const useRoomStore = defineStore("room", () => {
       encrypted,
     });
     if (res.message) {
-      await ingestServerMessages([res.message], false);
+      // 不在此处推进 lastMsgId，避免跳过并发期间其他成员更小 ID 的消息
+      await ingestServerMessages([res.message], false, false);
     }
   }
 
@@ -813,26 +851,30 @@ export const useRoomStore = defineStore("room", () => {
       .filter((p) => p.peer_id !== peerId.value)
       .map((p) => p.peer_id);
     if (!remotePeers.length) {
-      throw new Error("超过 1.5MB 的大文件需走 P2P 直传，请等待对方在线后再发送");
+      throw new Error("超过 1MB 的大文件需走 P2P 直传，请等待对方在线后再发送");
     }
     await call.sendFileP2P(file, remotePeers);
     pushLocalSystemNotice(`已发起 P2P 大文件传输：${item.name} (${formatSize(file.size)})`);
   }
 
-  async function sendPendingAttachments(caption = "") {
-    if (pendingAttachments.value.length === 0 || sending.value) return;
+  async function sendPendingAttachments(caption = ""): Promise<boolean> {
+    if (pendingAttachments.value.length === 0 || sending.value) return false;
     sending.value = true;
-    const queue = [...pendingAttachments.value];
     const cleanCaption = caption.trim();
-    clearPendingAttachments();
+    let captionUsed = false;
 
     try {
-      for (let i = 0; i < queue.length; i++) {
-        await sendSingleAttachment(queue[i], i === 0 ? cleanCaption : undefined);
+      while (pendingAttachments.value.length > 0) {
+        const current = pendingAttachments.value[0];
+        await sendSingleAttachment(current, !captionUsed ? cleanCaption : undefined);
+        captionUsed = true;
+        removePendingAttachment(current.id);
       }
       replyTarget.value = null;
+      return true;
     } catch (err) {
       notifyToast((err as Error).message || "附件发送失败");
+      return captionUsed;
     } finally {
       sending.value = false;
     }
@@ -869,21 +911,30 @@ export const useRoomStore = defineStore("room", () => {
   async function recallMessage(targetId: number) {
     const target = messages.value.find((m) => m.id === targetId);
     if (!target || !target.isMe || target.recalled || targetId <= 0) return;
-    const { payload, encrypted } = await encryptPayloadIfPrivate({ targetId } satisfies RecallPayload);
-    const res = await apiRequest<RecallResponse>("recall", {
-      roomId: roomId.value,
-      peerId: peerId.value,
-      senderName: settings.nickname,
-      passCheck: passCheck.value,
-      targetId,
-      payload,
-      encrypted,
-    });
-    applyRecallToMessage(targetId);
-    if (res.eventMessage) {
-      await ingestServerMessages([res.eventMessage], false);
+    if (recallingIds.has(targetId)) return;
+    recallingIds.add(targetId);
+    try {
+      const { payload, encrypted } = await encryptPayloadIfPrivate({ targetId } satisfies RecallPayload);
+      const res = await apiRequest<RecallResponse>("recall", {
+        roomId: roomId.value,
+        peerId: peerId.value,
+        peerToken: peerToken.value,
+        senderName: settings.nickname,
+        passCheck: passCheck.value,
+        targetId,
+        payload,
+        encrypted,
+      });
+      applyRecallToMessage(targetId);
+      if (res.eventMessage) {
+        await ingestServerMessages([res.eventMessage], false, false);
+      }
+      notifyToast("已撤回该条消息");
+    } catch (err) {
+      notifyToast(`撤回失败: ${(err as Error).message}`);
+    } finally {
+      recallingIds.delete(targetId);
     }
-    notifyToast("已撤回该条消息");
   }
 
   async function clearRoom() {
@@ -947,6 +998,7 @@ export const useRoomStore = defineStore("room", () => {
             JSON.stringify({
               roomId: roomId.value,
               peerId: peerId.value,
+              peerToken: peerToken.value,
               passCheck: passCheck.value,
             }),
           ],
@@ -959,11 +1011,18 @@ export const useRoomStore = defineStore("room", () => {
   async function leaveRoom() {
     const prevRoom = roomId.value;
     const prevPass = passCheck.value;
+    const prevToken = peerToken.value;
+    sessionEpoch++;
     inRoom.value = false;
     if (syncTimer) {
       clearTimeout(syncTimer);
       syncTimer = null;
     }
+    if (syncAbortController) {
+      syncAbortController.abort();
+      syncAbortController = null;
+    }
+    syncInFlight = false;
     clearPendingAttachments();
     await call.teardown();
 
@@ -971,6 +1030,7 @@ export const useRoomStore = defineStore("room", () => {
       apiRequest("leave", {
         roomId: prevRoom,
         peerId: peerId.value,
+        peerToken: prevToken,
         passCheck: prevPass,
       }).catch(() => {});
     }
@@ -978,16 +1038,29 @@ export const useRoomStore = defineStore("room", () => {
     roomId.value = "";
     password.value = "";
     passCheck.value = "";
+    peerToken.value = "";
     aesKey.value = null;
     clearedAt.value = 0;
     lastMsgId.value = 0;
     seenMsgIds.clear();
     seenSignalIds.clear();
+    recallingIds.clear();
     messages.value = [];
     peers.value = [];
     replyTarget.value = null;
     unreadHiddenCount.value = 0;
     updateDocumentTitle("", 0);
+
+    // 清理地址栏 ?room 与 ?private，避免退回大厅误显示「好友邀请」横幅
+    try {
+      const cleanUrl = new URL(location.href);
+      cleanUrl.searchParams.delete("room");
+      cleanUrl.searchParams.delete("private");
+      cleanUrl.hash = "";
+      history.replaceState(null, "", cleanUrl.toString());
+    } catch {
+      // ignore in non-browser test environments
+    }
   }
 
   function bindLifecycleListeners() {
@@ -1043,6 +1116,7 @@ export const useRoomStore = defineStore("room", () => {
     joinRoom,
     leaveRoom,
     applySyncResponse,
+    runSyncOnceForTest: runSyncOnce,
     startSyncLoop,
     triggerImmediateSync,
     setTyping,

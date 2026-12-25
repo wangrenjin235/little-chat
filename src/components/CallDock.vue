@@ -43,7 +43,7 @@ const vSrcObject: Directive<HTMLMediaElement, MediaStream | null> = {
 
 function hasLiveVideo(stream: MediaStream | null): boolean {
   if (!stream) return false;
-  return stream.getVideoTracks().some((t) => t.readyState === "live" && t.enabled);
+  return stream.getVideoTracks().some((t) => t.readyState === "live" && t.enabled && !t.muted);
 }
 
 const tiles = computed<TileItem[]>(() => {
@@ -181,7 +181,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
           v-src-object="tile.stream"
           autoplay
           playsinline
-          :muted="tile.muted"
+          :muted="tile.muted || call.fullscreenTileId === tile.id"
           class="w-full h-full object-cover"
           :class="{ hidden: !tile.hasVideo }"
         />

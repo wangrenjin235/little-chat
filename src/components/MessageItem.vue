@@ -10,7 +10,7 @@ import {
   Undo2,
 } from "lucide-vue-next";
 import { QUICK_REACTIONS } from "../../shared/protocol";
-import { renderMarkdownSafe } from "../services/markdown";
+import { isSafeMediaUrl, renderMarkdownSafe } from "../services/markdown";
 import { type ChatMessage, useRoomStore } from "../stores/room";
 import { formatSize, formatTime, getAvatarColor, getInitial } from "../stores/settings";
 
@@ -37,7 +37,15 @@ const isImageFile = computed(
   () =>
     props.msg.msgType === "file" &&
     Boolean(props.msg.file?.mime?.startsWith("image/")) &&
-    Boolean(props.msg.file?.dataUrl)
+    isSafeMediaUrl(props.msg.file?.dataUrl, "image")
+);
+
+const safeFileUrl = computed(() =>
+  isSafeMediaUrl(props.msg.file?.dataUrl, "file") ? props.msg.file?.dataUrl || "" : ""
+);
+
+const safeAudioUrl = computed(() =>
+  isSafeMediaUrl(props.msg.audio?.dataUrl, "audio") ? props.msg.audio?.dataUrl || "" : ""
 );
 
 const reactionEntries = computed(() =>
@@ -160,8 +168,8 @@ function handleRecall() {
           <button
             v-if="msg.replyTo"
             type="button"
-            class="w-full text-left mb-2 px-2.5 py-1.5 rounded-lg text-xs border-l-2 bg-black/15 hover:bg-black/25 transition block border-none"
-            :class="msg.isMe ? 'border-l-white/70 text-white/90' : 'border-l-blue-400 text-[var(--text-muted)]'"
+            class="w-full text-left mb-2 px-2.5 py-1.5 rounded-lg text-xs border-0 border-l-2 bg-black/15 hover:bg-black/25 transition block"
+            :class="msg.isMe ? 'border-l-white/75 text-white/90' : 'border-l-blue-400 text-[var(--text-muted)]'"
             @click.stop="emit('jumpTo', msg.replyTo.id)"
           >
             <div class="font-semibold truncate">{{ msg.replyTo.senderName }}</div>
@@ -192,13 +200,15 @@ function handleRecall() {
                 </div>
               </div>
               <a
-                :href="msg.file.dataUrl"
+                v-if="safeFileUrl"
+                :href="safeFileUrl"
                 :download="msg.file.name || 'file'"
                 class="px-2.5 py-1.5 rounded-lg bg-white/20 hover:bg-white/30 text-inherit no-underline text-xs font-semibold inline-flex items-center gap-1 shrink-0"
               >
                 <Download class="w-3.5 h-3.5" />
                 <span>下载</span>
               </a>
+              <span v-else class="text-[11px] opacity-70 shrink-0">已拦截不安全链接</span>
             </div>
             <div v-if="msg.text" class="mt-2 text-sm whitespace-pre-wrap">{{ msg.text }}</div>
           </template>
@@ -210,11 +220,13 @@ function handleRecall() {
                 <Mic class="w-4 h-4" />
               </div>
               <audio
-                :src="msg.audio.dataUrl"
+                v-if="safeAudioUrl"
+                :src="safeAudioUrl"
                 controls
                 preload="metadata"
                 class="h-8 max-w-[190px] sm:max-w-[220px]"
               />
+              <span v-else class="text-xs opacity-75">语音链接无效</span>
               <span class="text-xs font-mono opacity-85 shrink-0">{{ msg.audio.durationSec }}s</span>
             </div>
           </template>

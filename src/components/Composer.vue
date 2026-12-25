@@ -35,6 +35,7 @@ const showMobileDrawer = ref(false);
 const showEmojiPicker = ref(false);
 
 const recording = ref(false);
+const startingRecording = ref(false);
 const recordSec = ref(0);
 let recorder: VoiceRecorder | null = null;
 let recordTimer: ReturnType<typeof setInterval> | null = null;
@@ -68,10 +69,12 @@ async function handleSend() {
 
   if (room.pendingAttachments.length > 0) {
     const caption = draft.value;
-    draft.value = "";
-    await nextTick();
-    autoResize();
-    await room.sendPendingAttachments(caption);
+    const captionSent = await room.sendPendingAttachments(caption);
+    if (captionSent) {
+      draft.value = "";
+      await nextTick();
+      autoResize();
+    }
     return;
   }
 
@@ -155,6 +158,8 @@ function insertEmoji(em: string) {
 }
 
 async function startRecording() {
+  if (recording.value || startingRecording.value) return;
+  startingRecording.value = true;
   showMobileDrawer.value = false;
   showEmojiPicker.value = false;
   recorder = new VoiceRecorder();
@@ -170,6 +175,8 @@ async function startRecording() {
   } catch (err) {
     recorder = null;
     room.notifyToast((err as Error).message || "无法启动录音");
+  } finally {
+    startingRecording.value = false;
   }
 }
 
@@ -353,7 +360,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="lc-btn-ghost px-2.5 py-1 rounded-lg text-xs inline-flex items-center gap-1 text-[var(--text-muted)]"
-          title="发送文件（≤1.5MB 加密直发，更大自动走 P2P）"
+          title="发送文件（≤1MB 加密直发，更大自动走 P2P）"
           @click="fileInputEl?.click()"
         >
           <Paperclip class="w-3.5 h-3.5" /> 文件

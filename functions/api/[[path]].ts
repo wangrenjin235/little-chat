@@ -28,6 +28,7 @@ import {
   json,
   readJsonBody,
   validateRoomId,
+  verifyPeerToken,
   verifyRoomAccess,
   type RoomRecord,
 } from "../lib/http";
@@ -37,6 +38,14 @@ export interface Env {
 }
 
 const ALLOWED_POST_TYPES = new Set(["text", "file", "audio", "system", "reaction"]);
+const RECALLABLE_TYPES = new Set(["text", "file", "audio"]);
+
+function createPeerToken(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `tk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
+}
 
 export const onRequest: PagesFunction<Env> = async (context) => {
   const { request, env } = context;
@@ -200,13 +209,17 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         }
       }
 
+      const peerToken = createPeerToken();
       await db
         .prepare(`
-          INSERT INTO peers (room_id, peer_id, nickname, typing_until, in_call, last_seen)
-          VALUES (?, ?, ?, 0, 0, ?)
-          ON CONFLICT(room_id, peer_id) DO UPDATE SET nickname = excluded.nickname, last_seen = excluded.last_seen
+          INSERT INTO peers (room_id, peer_id, peer_token, nickname, typing_until, in_call, last_seen)
+          VALUES (?, ?, ?, ?, 0, 0, ?)
+          ON CONFLICT(room_id, peer_id) DO UPDATE SET
+            peer_token = excluded.peer_token,
+            nickname = excluded.nickname,
+            last_seen = excluded.last_seen
         `)
-        .bind(roomId, peerId, nickname, now)
+        .bind(roomId, peerId, peerToken, nickname, now)
         .run();
 
       const [peersRes, msgsRes] = await db.batch([
@@ -231,6 +244,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         isPrivate: roomIsPrivate,
         ttlHours: roomTtl,
         clearedAt,
+        peerToken,
         peers: (peersRes.results || []) as PeerRow[],
         messages: (msgsRes.results || []) as MessageRow[],
         serverTime: now,
@@ -242,6 +256,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const body = await readJsonBody<Partial<SyncRequest>>(request);
       const roomId = validateRoomId(body.roomId);
       const peerId = String(body.peerId || "").trim().slice(0, 64);
+      const peerToken = String(body.peerToken || "").trim().slice(0, 128);
       const nickname = String(body.nickname || "匿名极客").trim().slice(0, 32) || "匿名极客";
       const passCheck = String(body.passCheck || "").slice(0, 128);
       const afterId = Math.max(0, Number(body.afterId) || 0);
@@ -250,28 +265,39 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       if (!roomId || !peerId) return json({ error: "参数不完整" }, 400);
 
-      const auth = await verifyRoomAccess(db, roomId, passCheck);
-      if (!auth.ok) return json({ error: auth.error }, auth.status);
+      const rateKey = `join-fail:${roomId}:${getClientIp(request)}`;
+      const auth = await verifyRoomAccess(db, roomId, passCheck, { key: rateKey, now });
+      if (!auth.ok) {
+        return json(
+          { error: auth.error, ...(auth.retryAfterSec ? { retryAfterSec: auth.retryAfterSec } : {}) },
+          auth.status
+        );
+      }
 
       // 读当前 peer 心跳，按需写入以大幅降低 D1 写入行数
       const existingPeer = await db
-        .prepare("SELECT nickname, typing_until, in_call, last_seen FROM peers WHERE room_id = ? AND peer_id = ?")
+        .prepare("SELECT peer_token, nickname, typing_until, in_call, last_seen FROM peers WHERE room_id = ? AND peer_id = ?")
         .bind(roomId, peerId)
         .first<StoredPeerState>();
 
+      if (existingPeer?.peer_token && peerToken && existingPeer.peer_token !== peerToken) {
+        return json({ error: "成员身份凭证无效" }, 403);
+      }
+
       if (shouldWriteHeartbeat(existingPeer, { nickname, typing, inCall }, now)) {
         const typingUntil = typing ? now + 3500 : 0;
+        const tokenToStore = existingPeer?.peer_token || peerToken || null;
         await db
           .prepare(`
-            INSERT INTO peers (room_id, peer_id, nickname, typing_until, in_call, last_seen)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO peers (room_id, peer_id, peer_token, nickname, typing_until, in_call, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(room_id, peer_id) DO UPDATE SET
               nickname = excluded.nickname,
               typing_until = excluded.typing_until,
               in_call = excluded.in_call,
               last_seen = excluded.last_seen
           `)
-          .bind(roomId, peerId, nickname, typingUntil, inCall, now)
+          .bind(roomId, peerId, tokenToStore, nickname, typingUntil, inCall, now)
           .run();
       }
 
@@ -322,6 +348,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const body = await readJsonBody<Partial<PostMessageRequest>>(request);
       const roomId = validateRoomId(body.roomId);
       const peerId = String(body.peerId || "").trim().slice(0, 64);
+      const peerToken = String(body.peerToken || "").trim().slice(0, 128);
       const senderName = String(body.senderName || "匿名极客").trim().slice(0, 32) || "匿名极客";
       const passCheck = String(body.passCheck || "").slice(0, 128);
       const msgType = ALLOWED_POST_TYPES.has(String(body.msgType)) ? String(body.msgType) : "text";
@@ -330,8 +357,18 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       if (!roomId || !peerId || !payload) return json({ error: "消息内容不能为空" }, 400);
 
-      const auth = await verifyRoomAccess(db, roomId, passCheck);
-      if (!auth.ok) return json({ error: auth.error }, auth.status);
+      const rateKey = `join-fail:${roomId}:${getClientIp(request)}`;
+      const auth = await verifyRoomAccess(db, roomId, passCheck, { key: rateKey, now });
+      if (!auth.ok) {
+        return json(
+          { error: auth.error, ...(auth.retryAfterSec ? { retryAfterSec: auth.retryAfterSec } : {}) },
+          auth.status
+        );
+      }
+
+      if (peerToken && !(await verifyPeerToken(db, roomId, peerId, peerToken))) {
+        return json({ error: "成员身份凭证无效" }, 403);
+      }
 
       const insertRes = await db
         .prepare(`
@@ -373,18 +410,27 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const body = await readJsonBody<Partial<RecallRequest>>(request);
       const roomId = validateRoomId(body.roomId);
       const peerId = String(body.peerId || "").trim().slice(0, 64);
+      const peerToken = String(body.peerToken || "").trim().slice(0, 128);
       const senderName = String(body.senderName || "匿名极客").trim().slice(0, 32) || "匿名极客";
       const passCheck = String(body.passCheck || "").slice(0, 128);
       const targetId = Number(body.targetId) || 0;
-      const payload = typeof body.payload === "string" ? body.payload : JSON.stringify({ targetId });
-      const encrypted = body.encrypted ? 1 : 0;
 
       if (!roomId || !peerId || targetId <= 0) {
         return json({ error: "撤回参数不完整" }, 400);
       }
 
-      const auth = await verifyRoomAccess(db, roomId, passCheck);
-      if (!auth.ok) return json({ error: auth.error }, auth.status);
+      const rateKey = `join-fail:${roomId}:${getClientIp(request)}`;
+      const auth = await verifyRoomAccess(db, roomId, passCheck, { key: rateKey, now });
+      if (!auth.ok) {
+        return json(
+          { error: auth.error, ...(auth.retryAfterSec ? { retryAfterSec: auth.retryAfterSec } : {}) },
+          auth.status
+        );
+      }
+
+      if (!(await verifyPeerToken(db, roomId, peerId, peerToken))) {
+        return json({ error: "成员身份凭证无效，无法撤回" }, 403);
+      }
 
       const target = await db
         .prepare("SELECT id, peer_id, msg_type FROM messages WHERE id = ? AND room_id = ?")
@@ -397,6 +443,16 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       if (target.peer_id !== peerId) {
         return json({ error: "只能撤回自己发送的消息" }, 403);
       }
+      if (!RECALLABLE_TYPES.has(target.msg_type)) {
+        return json({ error: "该类型消息不可撤回" }, 400);
+      }
+
+      // 公开房间由服务端强制生成规范载荷，防止客户端伪造 targetId
+      const isEncryptedEvent = auth.room.is_private === 1 && body.encrypted ? 1 : 0;
+      const payload =
+        isEncryptedEvent === 1 && typeof body.payload === "string"
+          ? body.payload
+          : JSON.stringify({ targetId });
 
       const [, insertRes] = await db.batch([
         db
@@ -407,7 +463,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
             INSERT INTO messages (room_id, peer_id, sender_name, msg_type, payload, encrypted, created_at)
             VALUES (?, ?, ?, 'recall', ?, ?, ?)
           `)
-          .bind(roomId, peerId, senderName, payload, encrypted, now),
+          .bind(roomId, peerId, senderName, payload, isEncryptedEvent, now),
         db.prepare("UPDATE rooms SET updated_at = ? WHERE room_id = ?").bind(now, roomId),
       ]);
 
@@ -420,7 +476,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           sender_name: senderName,
           msg_type: "recall",
           payload,
-          encrypted,
+          encrypted: isEncryptedEvent,
           created_at: now,
         },
       });
@@ -431,6 +487,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const body = await readJsonBody<Partial<SignalRequest>>(request);
       const roomId = validateRoomId(body.roomId);
       const fromPeer = String(body.fromPeer || "").trim().slice(0, 64);
+      const peerToken = String(body.peerToken || "").trim().slice(0, 128);
       const toPeer = String(body.toPeer || "*").trim().slice(0, 64);
       const passCheck = String(body.passCheck || "").slice(0, 128);
       const signalType = String(body.signalType || "").trim().slice(0, 32);
@@ -439,8 +496,18 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       if (!roomId || !fromPeer || !signalType) return json({ error: "信令参数缺失" }, 400);
 
-      const auth = await verifyRoomAccess(db, roomId, passCheck);
-      if (!auth.ok) return json({ error: auth.error }, auth.status);
+      const rateKey = `join-fail:${roomId}:${getClientIp(request)}`;
+      const auth = await verifyRoomAccess(db, roomId, passCheck, { key: rateKey, now });
+      if (!auth.ok) {
+        return json(
+          { error: auth.error, ...(auth.retryAfterSec ? { retryAfterSec: auth.retryAfterSec } : {}) },
+          auth.status
+        );
+      }
+
+      if (peerToken && !(await verifyPeerToken(db, roomId, fromPeer, peerToken))) {
+        return json({ error: "成员身份凭证无效" }, 403);
+      }
 
       await db
         .prepare(`
@@ -453,18 +520,27 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       return json({ ok: true });
     }
 
-    // 7. 离开房间（私密房间校验 passCheck）
+    // 7. 离开房间（私密房间校验 passCheck + 成员凭证）
     if (path === "leave" && request.method === "POST") {
       const body = await readJsonBody<Partial<LeaveRequest>>(request);
       const roomId = validateRoomId(body.roomId);
       const peerId = String(body.peerId || "").trim().slice(0, 64);
+      const peerToken = String(body.peerToken || "").trim().slice(0, 128);
       const passCheck = String(body.passCheck || "").slice(0, 128);
       if (!roomId || !peerId) return json({ ok: true });
 
-      const auth = await verifyRoomAccess(db, roomId, passCheck);
+      const rateKey = `join-fail:${roomId}:${getClientIp(request)}`;
+      const auth = await verifyRoomAccess(db, roomId, passCheck, { key: rateKey, now });
       if (!auth.ok) {
         if (auth.status === 404) return json({ ok: true });
-        return json({ error: auth.error }, auth.status);
+        return json(
+          { error: auth.error, ...(auth.retryAfterSec ? { retryAfterSec: auth.retryAfterSec } : {}) },
+          auth.status
+        );
+      }
+
+      if (peerToken && !(await verifyPeerToken(db, roomId, peerId, peerToken))) {
+        return json({ error: "成员身份凭证无效" }, 403);
       }
 
       await db.prepare("DELETE FROM peers WHERE room_id = ? AND peer_id = ?").bind(roomId, peerId).run();
@@ -478,8 +554,14 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const passCheck = String(body.passCheck || "").slice(0, 128);
       if (!roomId) return json({ error: "房间名无效" }, 400);
 
-      const auth = await verifyRoomAccess(db, roomId, passCheck);
-      if (!auth.ok) return json({ error: auth.error }, auth.status);
+      const rateKey = `join-fail:${roomId}:${getClientIp(request)}`;
+      const auth = await verifyRoomAccess(db, roomId, passCheck, { key: rateKey, now });
+      if (!auth.ok) {
+        return json(
+          { error: auth.error, ...(auth.retryAfterSec ? { retryAfterSec: auth.retryAfterSec } : {}) },
+          auth.status
+        );
+      }
 
       const clearedAt = Math.max(now, (auth.room.cleared_at || 0) + 1);
       await db.batch([

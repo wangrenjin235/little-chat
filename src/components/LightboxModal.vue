@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from "vue";
+import { computed, onMounted, onUnmounted } from "vue";
 import { Download, X } from "lucide-vue-next";
+import { isSafeMediaUrl } from "../services/markdown";
 
 const props = defineProps<{
   src: string;
@@ -8,8 +9,10 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: [] }>();
 
+const safeSrc = computed(() => (isSafeMediaUrl(props.src, "image") ? props.src : ""));
+
 function onKeydown(e: KeyboardEvent) {
-  if (props.src && e.key === "Escape") emit("close");
+  if (safeSrc.value && e.key === "Escape") emit("close");
 }
 
 onMounted(() => window.addEventListener("keydown", onKeydown));
@@ -19,18 +22,18 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
 <template>
   <Teleport to="body">
     <div
-      v-if="src"
+      v-if="safeSrc"
       class="fixed inset-0 z-[100] bg-black/80 backdrop-blur-md flex flex-col items-center justify-center p-4 gap-3"
       @click.self="emit('close')"
     >
       <img
-        :src="src"
+        :src="safeSrc"
         :alt="name || '图片预览'"
         class="max-w-[94vw] max-h-[80vh] rounded-xl shadow-2xl object-contain"
       />
       <div class="flex items-center gap-2.5">
         <a
-          :href="src"
+          :href="safeSrc"
           :download="name || 'image.png'"
           class="lc-btn-primary h-10 px-4 rounded-xl text-sm inline-flex items-center gap-1.5 no-underline"
         >

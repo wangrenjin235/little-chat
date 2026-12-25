@@ -20,8 +20,8 @@
 - **语音消息**：基于 `MediaRecorder` 录制最长 60 秒语音条（自动兼容 WebM/Opus 与 Safari MP4/AAC），走端到端加密通道发送，气泡内直接播放。
 - **多附件预览 & 分级传输**：支持多选图片/文件、拖拽发送与 `Ctrl+V` 粘贴截图，先进入输入区待发预览栏确认或附带说明文字后再发送：
   - **图片（≤ 12MB）**：Canvas 自动压缩（最长边 1600px，≤ 1.4MB GIF 保留动图），加密通道发送，支持大图预览与下载原图。
-  - **小文件（≤ 1.5MB）**：经端到端加密通道直发。
-  - **大文件（> 1.5MB）**：自动通过 WebRTC `RTCDataChannel` 16KB 分片 P2P 点对点直传，支持握手超时清理、进度展示与手动取消。
+  - **小文件（≤ 1MB）**：经端到端加密通道直发（兼顾 AES-GCM 双重 Base64 编码与 D1 单行 2MB 上限）。
+  - **大文件（> 1MB）**：自动通过 WebRTC `RTCDataChannel` 16KB 分片 P2P 点对点直传，支持握手超时清理、进度展示与手动取消。
 - **状态与通知**：日期分割线、连续消息紧凑分组、成员进出房提示、正在输入提示、新消息轻提示音、后台标签页未读数提醒、可选桌面通知（私密房通知隐藏正文），以及本地导出已解密记录为 `.md` / `.txt`。
 
 ### 🎥 多人音视频通话与屏幕共享
@@ -91,7 +91,7 @@ little-chat/
 ### 3. 创建 Pages 项目并绑定 D1
 1. 进入 **Workers 和 Pages** → **创建应用程序** → 切换到 **Pages** → **导入现有 Git 存储库**，选择 `little-chat`。
 2. **构建配置**：
-   - 构建命令：`npm run build`
+   - 构建命令：`npm run build`（若希望 Cloudflare Pages 使用 Bun 锁文件 `bun.lock`，可改为 `bun install --frozen-lockfile && bun --bun run build` 并设置 `SKIP_DEPENDENCY_INSTALL=true`、`BUN_VERSION=1.3`）
    - 构建输出目录：`dist`
    - 环境变量：添加 `NODE_VERSION` = `20`
    - 点击 **保存并部署**。

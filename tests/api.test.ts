@@ -224,24 +224,31 @@ describe("Cloudflare Pages Functions API (real SQLite)", () => {
   });
 
   test("POST /api/recall verifies message author, scrubs original payload, and emits recall event", async () => {
-    await callApi("POST", "join", {
+    const joinA = await callApi("POST", "join", {
       roomId: "recall-room",
       peerId: "pA",
       nickname: "Alice",
       isPrivate: true,
       passCheck: "hash-r",
     });
-    await callApi("POST", "join", {
+    const joinB = await callApi("POST", "join", {
       roomId: "recall-room",
       peerId: "pB",
       nickname: "Bob",
       isPrivate: true,
       passCheck: "hash-r",
     });
+    const tokenA = joinA.data.peerToken;
+    const tokenB = joinB.data.peerToken;
+    expect(typeof tokenA).toBe("string");
+    expect(tokenA.length).toBeGreaterThan(8);
+    // peerToken must NEVER be leaked in peer list
+    expect(joinB.data.peers[0].peer_token).toBeUndefined();
 
     const sent = await callApi("POST", "messages", {
       roomId: "recall-room",
       peerId: "pA",
+      peerToken: tokenA,
       senderName: "Alice",
       passCheck: "hash-r",
       msgType: "text",
@@ -254,6 +261,7 @@ describe("Cloudflare Pages Functions API (real SQLite)", () => {
     const hijack = await callApi("POST", "recall", {
       roomId: "recall-room",
       peerId: "pB",
+      peerToken: tokenB,
       senderName: "Bob",
       passCheck: "hash-r",
       targetId,
@@ -261,6 +269,20 @@ describe("Cloudflare Pages Functions API (real SQLite)", () => {
       encrypted: 1,
     });
     expect(hijack.status).toBe(403);
+
+    // Spoofing Alice's peerId with Bob's token (or missing token) must ALSO be rejected with 403
+    const spoof = await callApi("POST", "recall", {
+      roomId: "recall-room",
+      peerId: "pA",
+      peerToken: tokenB,
+      senderName: "Bob",
+      passCheck: "hash-r",
+      targetId,
+      payload: JSON.stringify({ iv: "2", ct: "spoof" }),
+      encrypted: 1,
+    });
+    expect(spoof.status).toBe(403);
+
     const untouched = d1.db.query("SELECT msg_type, payload FROM messages WHERE id = ?").get(targetId) as {
       msg_type: string;
       payload: string;
@@ -272,6 +294,7 @@ describe("Cloudflare Pages Functions API (real SQLite)", () => {
     const ok = await callApi("POST", "recall", {
       roomId: "recall-room",
       peerId: "pA",
+      peerToken: tokenA,
       senderName: "Alice",
       passCheck: "hash-r",
       targetId,
@@ -280,6 +303,19 @@ describe("Cloudflare Pages Functions API (real SQLite)", () => {
     });
     expect(ok.status).toBe(200);
     expect(ok.data.eventMessage.msg_type).toBe("recall");
+
+    // Recalling a control row (like reaction/recall) must be rejected with 400
+    const recallControl = await callApi("POST", "recall", {
+      roomId: "recall-room",
+      peerId: "pA",
+      peerToken: tokenA,
+      senderName: "Alice",
+      passCheck: "hash-r",
+      targetId: ok.data.eventMessage.id,
+      payload: JSON.stringify({ iv: "4", ct: "bad" }),
+      encrypted: 1,
+    });
+    expect(recallControl.status).toBe(400);
 
     const scrubbed = d1.db.query("SELECT msg_type, payload, encrypted FROM messages WHERE id = ?").get(targetId) as {
       msg_type: string;
@@ -294,6 +330,7 @@ describe("Cloudflare Pages Functions API (real SQLite)", () => {
     const syncB = await callApi("POST", "sync", {
       roomId: "recall-room",
       peerId: "pB",
+      peerToken: tokenB,
       nickname: "Bob",
       passCheck: "hash-r",
       afterId: targetId,
@@ -301,6 +338,114 @@ describe("Cloudflare Pages Functions API (real SQLite)", () => {
       inCall: false,
     });
     expect(syncB.data.messages.some((m: { msg_type: string }) => m.msg_type === "recall")).toBe(true);
+  });
+
+  test("public room recall enforces canonical targetId payload and cannot hide another peer's message", async () => {
+    const joinA = await callApi("POST", "join", {
+      roomId: "pub-recall",
+      peerId: "pA",
+      nickname: "Alice",
+      isPrivate: false,
+    });
+    const sentA = await callApi("POST", "messages", {
+      roomId: "pub-recall",
+      peerId: "pA",
+      peerToken: joinA.data.peerToken,
+      senderName: "Alice",
+      msgType: "text",
+      payload: JSON.stringify({ text: "my own" }),
+      encrypted: 0,
+    });
+
+    const recallRes = await callApi("POST", "recall", {
+      roomId: "pub-recall",
+      peerId: "pA",
+      peerToken: joinA.data.peerToken,
+      senderName: "Alice",
+      targetId: sentA.data.message.id,
+      // Attempt to inject a different targetId in plaintext payload
+      payload: JSON.stringify({ targetId: 9999 }),
+      encrypted: 0,
+    });
+    expect(recallRes.status).toBe(200);
+    expect(JSON.parse(recallRes.data.eventMessage.payload).targetId).toBe(sentA.data.message.id);
+  });
+
+  test("rate-limits password brute-forcing across non-join endpoints (/api/sync, /api/messages) and pre-checks Content-Length", async () => {
+    await callApi("POST", "join", {
+      roomId: "rl-all",
+      peerId: "p1",
+      nickname: "Owner",
+      isPrivate: true,
+      passCheck: "right-hash",
+    });
+
+    for (let i = 0; i < 5; i++) {
+      const fail = await callApi(
+        "POST",
+        "sync",
+        {
+          roomId: "rl-all",
+          peerId: "p1",
+          nickname: "Eve",
+          passCheck: "wrong-hash",
+          afterId: 0,
+          typing: false,
+          inCall: false,
+        },
+        { "CF-Connecting-IP": "198.51.100.77" }
+      );
+      expect(fail.status).toBe(403);
+    }
+
+    const blocked = await callApi(
+      "POST",
+      "sync",
+      {
+        roomId: "rl-all",
+        peerId: "p1",
+        nickname: "Eve",
+        passCheck: "right-hash",
+        afterId: 0,
+        typing: false,
+        inCall: false,
+      },
+      { "CF-Connecting-IP": "198.51.100.77" }
+    );
+    expect(blocked.status).toBe(429);
+
+    // Content-Length pre-check rejects oversized header immediately
+    const hugeHeader = await callApi(
+      "POST",
+      "messages",
+      { roomId: "rl-all", peerId: "p1", msgType: "text", payload: "{}" },
+      { "Content-Length": String(MAX_PAYLOAD_BYTES + 100) }
+    );
+    expect(hugeHeader.status).toBe(413);
+  });
+
+  test("max-allowed encrypted file in a private room stays safely below D1 2MB row limit", async () => {
+    const { deriveRoomSecrets, encryptJSON } = await import("../src/services/crypto");
+    const { MAX_ENCRYPTED_FILE_BYTES } = await import("../shared/protocol");
+    expect(MAX_PAYLOAD_BYTES).toBeLessThanOrEqual(1_950_000);
+
+    const { aesKey } = await deriveRoomSecrets("d1-limit", "Pwd12345");
+    // Simulate base64 DataURL of max allowed raw file size
+    const rawBytes = new Uint8Array(MAX_ENCRYPTED_FILE_BYTES);
+    let bin = "";
+    for (let i = 0; i < rawBytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...rawBytes.subarray(i, i + 0x8000));
+    }
+    const dataUrl = `data:application/octet-stream;base64,${btoa(bin)}`;
+    const encryptedPayload = await encryptJSON(aesKey, {
+      name: "max.bin",
+      mime: "application/octet-stream",
+      size: MAX_ENCRYPTED_FILE_BYTES,
+      dataUrl,
+    });
+    const utf8Bytes = new TextEncoder().encode(encryptedPayload).length;
+    expect(utf8Bytes).toBeLessThan(2_000_000);
+    expect(utf8Bytes).toBeLessThan(MAX_PAYLOAD_BYTES);
   });
 
   test("POST /api/leave requires passCheck for private rooms and deletes peer when valid", async () => {

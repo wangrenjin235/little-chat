@@ -41,6 +41,7 @@ export class VoiceRecorder {
   private startedAt = 0;
   private chosenMime = "";
   private cancelled = false;
+  private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
 
   static isSupported(): boolean {
     return (
@@ -57,7 +58,12 @@ export class VoiceRecorder {
 
     this.chunks = [];
     this.cancelled = false;
-    this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (this.cancelled) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error("录音已取消");
+    }
+    this.stream = stream;
     this.chosenMime = pickSupportedAudioMime();
 
     try {
@@ -65,8 +71,13 @@ export class VoiceRecorder {
         ? new MediaRecorder(this.stream, { mimeType: this.chosenMime })
         : new MediaRecorder(this.stream);
     } catch {
-      this.cleanupStream();
-      throw new Error("无法初始化语音录制器，请检查浏览器音频编码支持");
+      try {
+        this.chosenMime = "";
+        this.mediaRecorder = new MediaRecorder(this.stream);
+      } catch {
+        this.cleanupStream();
+        throw new Error("无法初始化语音录制器，请检查浏览器音频编码支持");
+      }
     }
 
     this.mediaRecorder.ondataavailable = (ev: BlobEvent) => {
@@ -80,7 +91,7 @@ export class VoiceRecorder {
 
     if (onMaxDuration) {
       const limitMs = MAX_AUDIO_DURATION_SEC * 1000;
-      setTimeout(() => {
+      this.maxDurationTimer = setTimeout(() => {
         if (this.mediaRecorder && this.mediaRecorder.state === "recording") {
           onMaxDuration();
         }
@@ -150,6 +161,10 @@ export class VoiceRecorder {
   }
 
   private cleanupStream(): void {
+    if (this.maxDurationTimer) {
+      clearTimeout(this.maxDurationTimer);
+      this.maxDurationTimer = null;
+    }
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;

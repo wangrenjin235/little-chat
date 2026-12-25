@@ -7,7 +7,7 @@ Object.assign(globalThis, {
   document: dom.window.document,
 });
 
-import { renderMarkdownSafe } from "../src/services/markdown";
+import { isSafeMediaUrl, renderMarkdownSafe } from "../src/services/markdown";
 import { VoiceRecorder } from "../src/services/recorder";
 
 describe("markdown service", () => {
@@ -61,5 +61,48 @@ describe("voice recorder graceful fallback", () => {
     } finally {
       (globalThis as Record<string, unknown>).MediaRecorder = origMR;
     }
+  });
+
+  test("stops leaked mic tracks if cancel() is called while getUserMedia is pending", async () => {
+    let stopped = false;
+    let resolveMic!: (stream: MediaStream) => void;
+    const fakeStream = {
+      getTracks: () => [{ stop: () => { stopped = true; } }],
+    } as unknown as MediaStream;
+
+    const origMR = (globalThis as Record<string, unknown>).MediaRecorder;
+    const origNav = (globalThis as Record<string, unknown>).navigator;
+    (globalThis as Record<string, unknown>).MediaRecorder = class {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      start() { this.state = "recording"; }
+      stop() { this.state = "inactive"; }
+    };
+    (globalThis as Record<string, unknown>).navigator = {
+      mediaDevices: {
+        getUserMedia: () => new Promise<MediaStream>((r) => { resolveMic = r; }),
+      },
+    };
+    try {
+      const rec = new VoiceRecorder();
+      const startPromise = rec.start();
+      rec.cancel();
+      resolveMic(fakeStream);
+      await expect(startPromise).rejects.toThrow("录音已取消");
+      expect(stopped).toBe(true);
+    } finally {
+      (globalThis as Record<string, unknown>).MediaRecorder = origMR;
+      (globalThis as Record<string, unknown>).navigator = origNav;
+    }
+  });
+
+  test("isSafeMediaUrl rejects javascript:, data:text/html, and unsafe schemes", () => {
+    expect(isSafeMediaUrl("data:image/png;base64,abc", "image")).toBe(true);
+    expect(isSafeMediaUrl("blob:https://chat.example.com/123", "image")).toBe(true);
+    expect(isSafeMediaUrl("data:image/svg+xml;base64,abc", "image")).toBe(false);
+    expect(isSafeMediaUrl("data:audio/webm;base64,abc", "audio")).toBe(true);
+    expect(isSafeMediaUrl("javascript:alert(1)", "file")).toBe(false);
+    expect(isSafeMediaUrl("data:text/html,<script>alert(1)</script>", "file")).toBe(false);
+    expect(isSafeMediaUrl("data:application/pdf;base64,abc", "file")).toBe(true);
   });
 });

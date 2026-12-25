@@ -484,4 +484,66 @@ describe("ChitRTC upgraded engine", () => {
     rtc.revokeAllObjectUrls();
     expect(revokedUrls).toContain(received[0].url);
   });
+
+  test("receiver-side file-offer cleans up on handshake timeout and sendFileP2P cleans up on sendSignal failure", async () => {
+    const toasts: string[] = [];
+    const progressLog: string[] = [];
+    let shouldFailSignal = false;
+    const rtc = new ChitRTC({
+      sendSignal: async () => {
+        if (shouldFailSignal) throw new Error("network down");
+      },
+      getSelfPeerId: () => "pB",
+      getPeerName: (id) => id,
+      onToast: (m) => toasts.push(m),
+      onFileProgress: (m) => progressLog.push(m),
+      p2pHandshakeTimeoutMs: 30,
+    });
+
+    await rtc.handleSignal({
+      id: 10,
+      from_peer: "pA",
+      to_peer: "pB",
+      signal_type: "file-offer",
+      payload: JSON.stringify({ transferId: "rx-timeout", sdp: { type: "offer", sdp: "v=0" } }),
+      encrypted: 0,
+      created_at: Date.now(),
+    });
+    expect(rtc.getFilePeerForTest("pA:rx-timeout")).toBeDefined();
+
+    await new Promise((r) => setTimeout(r, 55));
+    expect(rtc.getFilePeerForTest("pA:rx-timeout")).toBeUndefined();
+    expect(progressLog[progressLog.length - 1]).toBe("");
+
+    // sendSignal error during sendFileP2P must clean up created peer immediately
+    shouldFailSignal = true;
+    const fakeFile = new File(["data"], "f.bin");
+    await expect(rtc.sendFileP2P(fakeFile, ["pC"])).rejects.toThrow("network down");
+    expect(rtc.getFilePeerForTest("pC:any")).toBeUndefined();
+    expect(rtc.getActiveFilePeerCountForTest()).toBe(0);
+  });
+
+  test("does not throw InvalidStateError if call-offer arrives while in have-remote-offer", async () => {
+    const rtc = new ChitRTC({
+      sendSignal: async () => {},
+      getSelfPeerId: () => "peer_a",
+      getPeerName: (id) => id,
+    });
+    await rtc.startCall("audio");
+    const pc = rtc.createCallPC("peer_b") as unknown as MockRTCPeerConnection;
+    pc.signalingState = "have-remote-offer";
+
+    await expect(
+      rtc.handleSignal({
+        id: 20,
+        from_peer: "peer_b",
+        to_peer: "peer_a",
+        signal_type: "call-offer",
+        payload: JSON.stringify({ sdp: { type: "offer", sdp: "dup" } }),
+        encrypted: 0,
+        created_at: Date.now(),
+      })
+    ).resolves.toBeUndefined();
+    expect(pc.rollbackCount).toBe(0);
+  });
 });

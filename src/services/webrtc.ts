@@ -18,6 +18,7 @@ export interface ChitRTCOptions {
   onRemoteLeave?: (peerId: string) => void;
   onLocalStream?: (stream: MediaStream, mode: CallMode) => void;
   onCallStateChange?: (active: boolean, mode: CallMode | null) => void;
+  onTrackStateChange?: () => void;
   onFileProgress?: (msg: string, transferId?: string | null) => void;
   onFileReceived?: (file: ReceivedP2PFile) => void;
   onToast?: (msg: string) => void;
@@ -47,6 +48,7 @@ export class ChitRTC {
   private onRemoteLeave?: ChitRTCOptions["onRemoteLeave"];
   private onLocalStream?: ChitRTCOptions["onLocalStream"];
   private onCallStateChange?: ChitRTCOptions["onCallStateChange"];
+  private onTrackStateChange?: ChitRTCOptions["onTrackStateChange"];
   private onFileProgress?: ChitRTCOptions["onFileProgress"];
   private onFileReceived?: ChitRTCOptions["onFileReceived"];
   private onToast?: ChitRTCOptions["onToast"];
@@ -76,6 +78,7 @@ export class ChitRTC {
     this.onRemoteLeave = opts.onRemoteLeave;
     this.onLocalStream = opts.onLocalStream;
     this.onCallStateChange = opts.onCallStateChange;
+    this.onTrackStateChange = opts.onTrackStateChange;
     this.onFileProgress = opts.onFileProgress;
     this.onFileReceived = opts.onFileReceived;
     this.onToast = opts.onToast;
@@ -89,6 +92,10 @@ export class ChitRTC {
 
   getFilePeerForTest(key: string): FilePeerEntry | undefined {
     return this.filePeers.get(key);
+  }
+
+  getActiveFilePeerCountForTest(): number {
+    return this.filePeers.size;
   }
 
   getIceServers(): RTCIceServer[] {
@@ -334,6 +341,11 @@ export class ChitRTC {
 
     pc.ontrack = (e) => {
       const stream = e.streams && e.streams[0] ? e.streams[0] : new MediaStream([e.track]);
+      if (e.track) {
+        e.track.onmute = () => this.onTrackStateChange?.();
+        e.track.onunmute = () => this.onTrackStateChange?.();
+        e.track.onended = () => this.onTrackStateChange?.();
+      }
       this.onRemoteStream?.(remotePeerId, stream);
     };
 
@@ -484,9 +496,15 @@ export class ChitRTC {
         }
       };
 
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await this.sendSignal(remotePeerId, "file-offer", { transferId, sdp: offer });
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await this.sendSignal(remotePeerId, "file-offer", { transferId, sdp: offer });
+      } catch (err) {
+        this.cleanupFilePeer(key);
+        if (this.filePeers.size === 0) this.onFileProgress?.("", null);
+        throw err;
+      }
     }
 
     return transferId;
@@ -562,7 +580,10 @@ export class ChitRTC {
       case "call-offer": {
         if (!this.inCall || !data.sdp) return;
         const pc = this.createCallPC(fromPeer);
-        if (pc.signalingState && pc.signalingState !== "stable") {
+        if (pc.signalingState === "have-remote-offer") {
+          return;
+        }
+        if (pc.signalingState === "have-local-offer") {
           const polite = String(this.getSelfPeerId() || "") < String(fromPeer);
           if (!polite) return;
           await pc.setLocalDescription({ type: "rollback" });
@@ -620,7 +641,14 @@ export class ChitRTC {
         if (!transferId || !sdp) return;
         const key = `${fromPeer}:${transferId}`;
         const pc = new RTCPeerConnection({ iceServers: this.getIceServers() });
+        let completed = false;
         const entry: FilePeerEntry = { pc, dc: null, cancelled: false };
+        entry.timeoutId = setTimeout(() => {
+          if (entry.cancelled || completed || entry.dc?.readyState === "open") return;
+          this.cleanupFilePeer(key);
+          if (this.filePeers.size === 0) this.onFileProgress?.("", null);
+          this.onToast?.(`接收 P2P 文件握手超时（${this.getPeerName(fromPeer)}）`);
+        }, this.p2pHandshakeTimeoutMs);
         this.filePeers.set(key, entry);
 
         pc.onicecandidate = (e) => {
@@ -629,15 +657,33 @@ export class ChitRTC {
           }
         };
 
+        pc.onconnectionstatechange = () => {
+          if ((pc.connectionState === "failed" || pc.connectionState === "closed") && !completed && !entry.cancelled) {
+            this.cleanupFilePeer(key);
+            if (this.filePeers.size === 0) this.onFileProgress?.("", null);
+          }
+        };
+
         pc.ondatachannel = (ev) => {
           const dc = ev.channel;
           entry.dc = dc;
+          if (entry.timeoutId) {
+            clearTimeout(entry.timeoutId);
+            entry.timeoutId = undefined;
+          }
           dc.binaryType = "arraybuffer";
           let state: {
             meta: { name: string; size: number; mime: string };
             chunks: BlobPart[];
             received: number;
           } | null = null;
+
+          dc.onclose = () => {
+            if (!completed && !entry.cancelled) {
+              this.cleanupFilePeer(key);
+              if (this.filePeers.size === 0) this.onFileProgress?.("", null);
+            }
+          };
 
           dc.onmessage = (msgEv) => {
             if (typeof msgEv.data === "string") {
@@ -659,6 +705,7 @@ export class ChitRTC {
                 };
                 this.onFileProgress?.(`正在接收 P2P 文件: ${state.meta.name} 0%`, transferId);
               } else if (ctrl.kind === "done" && state) {
+                completed = true;
                 const blob = new Blob(state.chunks, { type: state.meta.mime });
                 const url = URL.createObjectURL(blob);
                 this.objectUrls.add(url);
@@ -686,11 +733,16 @@ export class ChitRTC {
           };
         };
 
-        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-        await this.flushFileIce(key, pc);
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        await this.sendSignal(fromPeer, "file-answer", { transferId, sdp: answer });
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+          await this.flushFileIce(key, pc);
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await this.sendSignal(fromPeer, "file-answer", { transferId, sdp: answer });
+        } catch {
+          this.cleanupFilePeer(key);
+          if (this.filePeers.size === 0) this.onFileProgress?.("", null);
+        }
         break;
       }
 
