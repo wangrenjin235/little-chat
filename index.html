@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Little-Chat · 轻聊安全加密网页聊天室</title>
+  <meta name="description" content="部署在 Cloudflare Pages 的端到端加密中文网页聊天室，支持私密房间、文件分享、语音视频与屏幕共享" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- 未绑定 D1 数据库时的友好引导横幅 -->
+  <div class="setup-banner hidden" id="setupBanner" role="alert">
+    <strong>⚠️ 检测到后端尚未绑定 D1 数据库：</strong>
+    请前往 Cloudflare Pages 项目 → <b>设置</b> → <b>绑定</b> → 添加 <b>D1 数据库</b>（变量名必须填 <code>DB</code>），然后重试部署即可使用。
+  </div>
+
+  <!-- ==================== 首页大厅 VIEW ==================== -->
+  <main class="lobby-screen" id="lobbyScreen">
+    <div class="lobby-topbar">
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">💬</span>
+        <div>
+          <div class="brand-name">Little-Chat 轻聊</div>
+          <div class="brand-sub">端到端加密 · 免注册 · 自建边缘节点</div>
+        </div>
+      </div>
+      <button class="icon-btn" id="lobbyThemeBtn" type="button" title="切换深色/浅色主题">🌓 主题</button>
+    </div>
+
+    <div class="lobby-card">
+      <div class="lobby-hero">
+        <h1>打开网页，即刻安全沟通</h1>
+        <p>
+          支持<strong>私密密码房间（浏览器端 AES-256 端到端加密）</strong>、图片与文件收发、实时语音/视频与屏幕共享。
+          全部连接直走你自己的域名，告别海外节点连不上的烦恼。
+        </p>
+      </div>
+
+      <form class="lobby-form" id="joinForm" autocomplete="off">
+        <!-- 昵称 -->
+        <div class="field-group">
+          <label for="nicknameInput">你的昵称</label>
+          <div class="input-with-btn">
+            <input id="nicknameInput" type="text" maxlength="24" placeholder="输入昵称（支持中文）" required />
+            <button type="button" class="btn-ghost" id="randomNickBtn" title="随机昵称">🎲 随机</button>
+          </div>
+        </div>
+
+        <!-- 房间名 -->
+        <div class="field-group">
+          <label for="roomInput">房间名称</label>
+          <div class="input-with-btn">
+            <input id="roomInput" type="text" maxlength="48" placeholder="输入房间名（字母/数字/中文/横线）" required />
+            <button type="button" class="btn-ghost" id="randomRoomBtn" title="生成随机房间名">✨ 生成</button>
+          </div>
+          <div class="field-hint" id="roomDetectHint"></div>
+        </div>
+
+        <!-- 房间模式切换 -->
+        <div class="mode-tabs" role="tablist" aria-label="房间安全模式">
+          <button type="button" class="mode-tab active" id="modePrivateBtn" data-mode="private">
+            🔒 私密房间（端到端加密）
+          </button>
+          <button type="button" class="mode-tab" id="modePublicBtn" data-mode="public">
+            🌐 公开房间（免密码）
+          </button>
+        </div>
+
+        <!-- 房间密码（仅私密房间显示） -->
+        <div class="field-group" id="passwordGroup">
+          <label for="passwordInput">房间密码（仅在本地生成密钥，绝不明文上传）</label>
+          <div class="input-with-btn">
+            <input id="passwordInput" type="password" maxlength="64" placeholder="请输入或生成房间密码" />
+            <button type="button" class="btn-ghost" id="togglePwdBtn" title="显示/隐藏密码">👁</button>
+            <button type="button" class="btn-ghost" id="genPwdBtn" title="生成强密码">🔑 生成</button>
+          </div>
+        </div>
+
+        <div class="form-error hidden" id="lobbyError"></div>
+
+        <button type="submit" class="btn-primary btn-block" id="joinSubmitBtn">
+          进入房间 →
+        </button>
+      </form>
+
+      <!-- 最近房间 -->
+      <div class="recent-section hidden" id="recentSection">
+        <div class="recent-header">
+          <span>最近加入的房间</span>
+          <button type="button" class="text-btn" id="clearRecentBtn">清空记录</button>
+        </div>
+        <div class="recent-list" id="recentList"></div>
+      </div>
+
+      <!-- 核心特性条 -->
+      <div class="feature-badges">
+        <span>🔐 AES-256-GCM 加密</span>
+        <span>🖼 支持 Ctrl+V 粘贴发图</span>
+        <span>📁 P2P 大文件直传</span>
+        <span>🎥 音视频与屏幕共享</span>
+        <span>🔥 24h 自动焚毁</span>
+      </div>
+    </div>
+  </main>
+
+  <!-- ==================== 聊天房间 VIEW ==================== -->
+  <div class="room-screen hidden" id="roomScreen">
+    <!-- 房间顶栏 -->
+    <header class="room-header">
+      <div class="room-header-left">
+        <button class="icon-btn" id="leaveRoomBtn" type="button" title="离开房间">← 退出</button>
+        <div class="room-title-wrap">
+          <div class="room-title-row">
+            <span class="room-lock" id="roomLockIcon" title="加密状态">🔒</span>
+            <h2 class="room-name" id="roomTitle">房间名</h2>
+            <span class="conn-badge" id="connBadge">
+              <span class="conn-dot"></span>
+              <span id="connText">已连接</span>
+            </span>
+          </div>
+          <div class="room-subtitle" id="roomSubtitle">端到端加密已启用</div>
+        </div>
+      </div>
+
+      <div class="room-header-actions">
+        <button class="icon-btn" id="copyInviteBtn" type="button" title="复制房间邀请链接">🔗 邀请</button>
+        <button class="icon-btn" id="audioCallBtn" type="button" title="发起/加入语音通话">🎙 语音</button>
+        <button class="icon-btn" id="videoCallBtn" type="button" title="发起/加入视频通话">📹 视频</button>
+        <button class="icon-btn" id="screenShareBtn" type="button" title="共享屏幕">🖥 投屏</button>
+        <button class="icon-btn" id="togglePeersBtn" type="button" title="在线成员">
+          👥 <span id="onlineCountBadge">1</span>
+        </button>
+        <button class="icon-btn" id="soundToggleBtn" type="button" title="提示音开关">🔔</button>
+        <button class="icon-btn" id="settingsBtn" type="button" title="房间与更多设置">⚙️</button>
+      </div>
+    </header>
+
+    <!-- 音视频 / 屏幕共享通话面板（通话时展开） -->
+    <section class="call-dock hidden" id="callDock" aria-label="实时音视频通话">
+      <div class="call-dock-bar">
+        <div class="call-status">
+          <span class="pulse-dot"></span>
+          <span id="callStatusText">通话已连接</span>
+        </div>
+        <div class="call-controls">
+          <button class="ctrl-btn" id="muteAudioBtn" type="button">🎙 静音</button>
+          <button class="ctrl-btn" id="toggleCamBtn" type="button">📷 关摄像头</button>
+          <button class="ctrl-btn" id="switchScreenBtn" type="button">🖥 共享屏幕</button>
+          <button class="ctrl-btn danger" id="hangupBtn" type="button">📞 挂断</button>
+        </div>
+      </div>
+      <div class="video-grid" id="videoGrid"></div>
+    </section>
+
+    <!-- 主体布局：聊天流 + 右侧在线成员栏 -->
+    <div class="room-body">
+      <section class="chat-pane">
+        <!-- 消息列表 -->
+        <div class="message-list" id="messageList" role="log" aria-live="polite"></div>
+
+        <!-- 正在输入提示 + 传输进度条 -->
+        <div class="status-strip">
+          <div class="typing-indicator" id="typingIndicator"></div>
+          <div class="transfer-status hidden" id="transferStatus"></div>
+        </div>
+
+        <!-- 底部输入区 -->
+        <div class="composer" id="composer">
+          <div class="composer-tools">
+            <button class="tool-btn" id="pickImageBtn" type="button" title="发送图片（也支持 Ctrl+V 直接粘贴截图）">🖼 图片</button>
+            <button class="tool-btn" id="pickFileBtn" type="button" title="发送文件（<=1.5MB 加密直发，更大文件自动走 WebRTC P2P 直传）">📎 文件</button>
+            <button class="tool-btn" id="insertCodeBtn" type="button" title="插入代码块">{ } 代码</button>
+            <span class="composer-tip">Enter 发送 · Shift+Enter 换行 · 支持粘贴/拖拽图片</span>
+          </div>
+          <div class="composer-row">
+            <textarea
+              id="messageInput"
+              rows="1"
+              placeholder="输入消息（支持 Markdown、代码块、直接粘贴截图）..."
+            ></textarea>
+            <button class="btn-primary send-btn" id="sendBtn" type="button">发送</button>
+          </div>
+          <input type="file" id="imageInput" accept="image/*" hidden />
+          <input type="file" id="fileInput" hidden />
+        </div>
+      </section>
+
+      <!-- 在线成员侧边栏 -->
+      <aside class="peers-sidebar" id="peersSidebar" aria-label="在线成员">
+        <div class="sidebar-header">
+          <span>在线成员 (<span id="sidebarOnlineCount">1</span>)</span>
+          <button class="text-btn mobile-only" id="closePeersBtn" type="button">关闭</button>
+        </div>
+        <div class="peers-list" id="peersList"></div>
+        <div class="sidebar-footer">
+          <div class="self-card">
+            <span>当前昵称：</span>
+            <strong id="selfNickDisplay"></strong>
+            <button class="text-btn" id="editNickInRoomBtn" type="button">修改</button>
+          </div>
+          <button class="btn-danger-outline btn-block" id="clearRoomBtn" type="button">
+            🔥 清空房间聊天记录
+          </button>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 邀请弹窗 -->
+  <div class="modal-backdrop hidden" id="inviteModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>邀请好友加入房间</h3>
+        <button class="icon-btn" data-close="inviteModal" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">把下面链接发给好友，对方用浏览器打开即可聊天，无需注册：</p>
+        <div class="copy-box">
+          <input id="inviteUrlField" type="text" readonly />
+          <button class="btn-primary" id="copyUrlOnlyBtn" type="button">复制链接</button>
+        </div>
+        <div class="hidden" id="invitePwdRow">
+          <p class="modal-desc" style="margin-top:12px">当前为<strong>私密加密房间</strong>，也可以一键复制包含密码的完整邀请口令：</p>
+          <button class="btn-ghost btn-block" id="copyUrlAndPwdBtn" type="button">📋 一键复制「链接 + 房间密码」</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设置弹窗 -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>房间与高级设置</h3>
+        <button class="icon-btn" data-close="settingsModal" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row">
+          <div>
+            <strong>界面主题</strong>
+            <div class="setting-sub">切换深色 / 浅色外观</div>
+          </div>
+          <button class="btn-ghost" id="roomThemeBtn" type="button">🌓 切换主题</button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>新消息提示音</strong>
+            <div class="setting-sub">收到别人消息时轻声提示</div>
+          </div>
+          <button class="btn-ghost" id="modalSoundBtn" type="button">已开启</button>
+        </div>
+        <div class="field-group" style="margin-top:14px">
+          <label for="customIceInput">自定义 WebRTC ICE / TURN 服务器（可选，JSON 数组）</label>
+          <textarea
+            id="customIceInput"
+            rows="3"
+            placeholder='留空使用内置 STUN；如在严格内网通话失败可填入 [{"urls":"turn:...","username":"...","credential":"..."}]'
+          ></textarea>
+          <button class="btn-ghost" id="saveIceBtn" type="button" style="margin-top:8px">保存 ICE 配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 图片大图预览弹窗 -->
+  <div class="modal-backdrop hidden" id="lightboxModal">
+    <div class="lightbox-wrap">
+      <img id="lightboxImg" alt="图片预览" />
+      <div class="lightbox-actions">
+        <a id="lightboxDownload" class="btn-primary" download>⬇ 下载原图</a>
+        <button class="btn-ghost" data-close="lightboxModal" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 轻提示 -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="./crypto.js"></script>
+  <script src="./webrtc.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
