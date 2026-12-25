@@ -1,122 +1,141 @@
 # Little-Chat（轻聊）
 
-参考 Chitchatter 设计、专为 **Cloudflare Pages + D1** 打造的零构建中文网页端到端加密聊天室。  
-不依赖国外公共 WebTorrent 节点，所有消息、在线状态与 WebRTC 信令均走你自己的 Cloudflare 域名，免注册、手机与电脑浏览器即开即聊。
+专为 **Cloudflare Pages + D1** 打造的现代中文端到端加密网页聊天室。  
+单仓库部署、免注册登录、手机与电脑浏览器即开即聊，所有消息、在线状态与 WebRTC 信令均运行在你自己的 Cloudflare 域名下。
 
 ---
 
-## 核心特性
+## 核心功能
 
-### 🔐 安全与房间管理
-- **私密端到端加密房间**：基于浏览器原生 Web Crypto API，使用 `PBKDF2-SHA256`（100,000 次迭代，独立盐值）分别派生服务端校验哈希 `passCheck` 与仅驻留浏览器内存的 `AES-256-GCM` 密钥（每条消息随机 12 字节 IV）。密码不明文上传，数据库仅存密文。
-- **公开免密房间**：无需密码，凭房间链接即可快速加入；支持自动检测已有房间状态及在线人数，空公开房（无在线成员且无消息）可升级为私密加密房。
-- **便捷邀请与体验**：支持中文/英文/数字房间名（1~48 字符），内置随机昵称、随机房间名、10 位高强度密码生成、最近房间记录（最多 6 条）、邀请链接直达横幅，以及一键复制「邀请链接」或「链接 + 密码」口令。
+### 🔐 端到端加密与隐私治理
+- **私密加密房间**：基于浏览器原生 Web Crypto API，使用 `PBKDF2-SHA256`（100,000 次迭代，双独立盐值）在本地派生服务端校验哈希与不可导出的 `AES-256-GCM` 密钥（每条消息随机 12 字节 IV）。密码不明文上传，服务端仅存密文。
+- **全链路信令加密**：私密房内的 WebRTC SDP 与 ICE 信令同样经房间 `AES-256-GCM` 密钥加密传输。
+- **公开房间与升级**：支持免密公开房间；空公开房间（无在线成员且无消息）可升级为私密加密房间；支持自动检测房间状态与在线人数。
+- **定时自动焚毁 & 跨端清空**：建房时可选 **1 小时 / 6 小时 / 24 小时** 自动焚毁周期；侧边栏支持一键清空房间记录并通过 `cleared_at` 自动同步清空房间内所有在线成员的本地消息；无人且无消息的过期房间自动清理。
+- **防爆破与安全响应头**：房间密码连续输错触发 IP 限流（5 分钟内 5 次返回 HTTP 429）；离开私密房间校验凭证；内置 Cloudflare Pages `_headers`（CSP、`X-Content-Type-Options`、`Referrer-Policy`、`Permissions-Policy`）。
 
-### 💬 聊天、图片与文件传输
-- **轻量 Markdown & 代码块**：支持围栏代码块（带语言标识与一键复制）、行内代码、粗体、斜体、自动识别链接以及单条消息一键复制。
-- **分级文件发送策略**（支持按钮选择、`Ctrl+V` 粘贴截图、拖拽发送）：
-  - **图片（≤ 12MB）**：浏览器端 Canvas 自动压缩（最长边 1600px，≤ 1.4MB 的 GIF 保留动图），加密后通过消息通道发送，支持点击查看大图预览与下载原图。
-  - **小文件（≤ 1.5MB）**：经端到端加密后通过消息通道直发。
-  - **大文件（> 1.5MB）**：当房间有其他在线成员时，自动建立 WebRTC `RTCDataChannel` 进行 16KB 分片 P2P 点对点直传（带背压控制与实时进度条）。
-- **实时状态反馈**：在线成员列表（自动彩色首字母头像、房内随时改昵称）、正在输入提示、可开关的新消息提示音，以及向上翻看历史时的未读计数与「回到最新」浮标。
+### 💬 现代即时聊天体验
+- **消息互动**：支持**引用回复**（气泡内展示引用预览并可点击定位高亮原消息）、**单条消息撤回**（仅限本人，服务端彻底清除原密文载荷并跨端同步）、**快捷表态（Reactions）** 与内置 **Emoji 选择器**。
+- **安全 Markdown 与代码高亮**：内置 `marked` + `highlight.js`（按需打包常用语言）+ `DOMPurify` 双层防 XSS 净化，代码块支持语言标识与一键复制，自动链接识别安全排除中文标点与括号。
+- **语音消息**：基于 `MediaRecorder` 录制最长 60 秒语音条（自动兼容 WebM/Opus 与 Safari MP4/AAC），走端到端加密通道发送，气泡内直接播放。
+- **多附件预览 & 分级传输**：支持多选图片/文件、拖拽发送与 `Ctrl+V` 粘贴截图，先进入输入区待发预览栏确认或附带说明文字后再发送：
+  - **图片（≤ 12MB）**：Canvas 自动压缩（最长边 1600px，≤ 1.4MB GIF 保留动图），加密通道发送，支持大图预览与下载原图。
+  - **小文件（≤ 1MB）**：经端到端加密通道直发（兼顾 AES-GCM 双重 Base64 编码与 D1 单行 2MB 上限）。
+  - **大文件（> 1MB）**：自动通过 WebRTC `RTCDataChannel` 16KB 分片 P2P 点对点直传，支持握手超时清理、进度展示与手动取消。
+- **状态与通知**：日期分割线、连续消息紧凑分组、成员进出房提示、正在输入提示、新消息轻提示音、后台标签页未读数提醒、可选桌面通知（私密房通知隐藏正文），以及本地导出已解密记录为 `.md` / `.txt`。
 
 ### 🎥 多人音视频通话与屏幕共享
-- 通过自建 `/api/signal` 信令接口建立 WebRTC Mesh 连接，支持**语音通话、视频通话、屏幕共享**。
-- 支持通话中静音、开关摄像头、热切换屏幕共享（纯语音切投屏自动触发 SDP 重协商并具备双端冲突回滚，停止共享后自动清理轨道切回语音模式）。
-- 房间内有他人通话时顶部常驻「语音加入 / 视频加入」提醒条。
-- 内置 Cloudflare / 小米 / Google 公共 STUN，并可在设置中配置自定义 JSON 格式 ICE / TURN 服务器以应对严格内网。
+- 支持多人语音通话、视频通话与屏幕共享（Mesh 架构），内置 ICE 候选缓冲队列（防止轮询竞态丢包）、断线 4 秒自动 `restartIce` 重连与双端重协商冲突回滚。
+- 支持纯语音通话热切换屏幕共享（自动触发 SDP 重协商）、停止共享后自动清理轨道并切回语音模式。
+- 无视频轨时展示彩色头像语音卡片；点击任意视频/投屏画面可**全屏放大查看**（`Esc` 退出）；移动端视频通话支持**前后摄像头一键切换**；房间有他人通话时顶部常驻「语音加入 / 视频加入」提醒条。
+- 内置公共 STUN，支持在设置中自定义 JSON 格式 ICE / TURN 服务器以穿透严格内网。
 
-### 🔥 自动焚毁与跨端清空
-- **自动过期清理**：离线成员 18 秒无心跳自动清理（关闭页面通过 `sendBeacon` 主动离房）；WebRTC 信令 60 秒过期；聊天记录 24 小时自动焚毁，单房间最多保留最近 300 条消息。
-- **一键清空并跨端同步**：侧边栏支持一键焚毁当前房间历史记录，并通过 `rooms.cleared_at` 自动同步清空房间内其他在线客户端的本地消息视图。
-
-### 📱 桌面端 & 移动端深度适配
-- 深色 / 浅色双主题切换（持久化至 `localStorage`）。
-- 手机浏览器专属适配：单行紧凑顶栏、输入区 `+` 折叠功能抽屉、侧滑成员抽屉、底部弹窗、防 iOS 聚焦放大、刘海屏/底栏安全区及软键盘视口适配。
+### 📱 分享与移动端适配
+- **扫码入房 & 双模式邀请链接**：邀请弹窗本地生成房间二维码，默认采用「链接与密码分离」安全模式，也支持一键切换为浏览器本地锚点直连模式（`#k=...`，锚点绝不发往服务器，对方打开自动填密并立即清除地址栏）。
+- **深浅双主题 & PWA**：支持深色/浅色主题切换、移动端单行紧凑顶栏、输入区 `+` 九宫格抽屉、侧滑成员抽屉、底部弹窗、安全区与软键盘视口适配，支持手机「添加到主屏幕」以独立窗口运行。
 
 ---
 
-## 项目结构
+## 技术栈与项目结构
 
-本项目为纯原生静态前端 + Cloudflare Pages Functions，**零外部依赖、零构建步骤**：
+- **前端**：Vue 3（`<script setup lang="ts">`）+ TypeScript + Vite 6 + Tailwind CSS v4 + Pinia + `lucide-vue-next` + `marked` + `highlight.js` + `DOMPurify` + `qrcode`
+- **后端**：Cloudflare Pages Functions（TypeScript）+ Cloudflare D1（SQLite）
 
 ```text
 little-chat/
-├── index.html                 # 单页视图（大厅、聊天室、通话面板、移动端抽屉与弹窗）
-├── styles.css                 # 深浅主题样式与桌面/平板/手机响应式布局
-├── app.js                     # 前端主控制器（房间流转、加密收发、轮询同步、UI 交互）
-├── crypto.js                  # 浏览器端 Web Crypto API（PBKDF2 + AES-256-GCM）模块
-├── webrtc.js                  # WebRTC 多人音视频/投屏（含重协商）与 P2P 大文件直传模块
+├── index.html                  # Vite 应用入口
+├── package.json                # 依赖与构建/检查/测试脚本
+├── vite.config.ts              # Vite + Vue + Tailwind v4 构建配置
+├── public/
+│   ├── _headers                # Cloudflare Pages 安全响应头
+│   ├── manifest.webmanifest    # PWA 清单
+│   └── favicon.svg             # 矢量品牌图标
+├── shared/
+│   └── protocol.ts             # 前后端共享类型契约、校验规则与常量
 ├── functions/
+│   ├── lib/
+│   │   ├── db.ts               # D1 自动建表、旧库迁移、节流清理与限流
+│   │   └── http.ts             # JSON 响应、UTF-8 字节限制与房间鉴权
 │   └── api/
-│       └── [[path]].js        # Cloudflare Pages Functions 后端 API 与 D1 自动建表/迁移
-└── README.md
+│       └── [[path]].ts         # Pages Functions 统一接口路由 (/api/*)
+├── src/
+│   ├── services/               # crypto / api / webrtc / markdown / recorder / notify
+│   ├── stores/                 # Pinia 状态库 (settings / room / call)
+│   ├── components/             # 12 个响应式 Vue 组件
+│   └── styles/main.css         # Tailwind v4 与深浅主题变量
+└── tests/                      # 覆盖真实 SQLite、加密、Markdown、WebRTC 与状态库的自动化测试
 ```
 
 ---
 
-## 架构与后端接口概览
+## 后端接口与 D1 额度优化
 
-- **同步机制**：前端通过 `POST /api/sync` 增量轮询同步心跳、输入状态、通话状态、增量消息（`afterId`）、清空时间戳（`clearedAt`）与 WebRTC 信令（前台标签页 1.2s / 后台 3.5s）。
-- **D1 数据表**（首次请求自动创建，已部署旧表自动补齐字段）：
-  - `rooms`：房间元信息、私密校验哈希与清空时间戳（`cleared_at`）
-  - `peers`：在线成员、心跳时间、正在输入及通话状态
-  - `messages`：聊天消息与加密载荷（单条请求上限约 2.6MB）
-  - `signals`：WebRTC 临时信令队列（定向信令读取后立即删除）
-- **API 路由**：
-  - `GET /api/health`：检查 D1 绑定状态并初始化表结构
-  - `GET /api/room-info?roomId=...`：查询房间是否存在、是否私密及在线人数
-  - `POST /api/join`：创建或加入房间、校验密码并返回在线成员与最近 120 条消息
-  - `POST /api/sync`：心跳与状态上报、过期数据清理、增量拉取消息/信令/清空状态
-  - `POST /api/messages`：写入消息并裁剪单房间历史至最近 300 条
-  - `POST /api/signal`：投递 WebRTC 信令
-  - `POST /api/leave`：离开房间
-  - `POST /api/clear`：清空房间消息并推进 `cleared_at`
+- **D1 五张表**（首次访问自动建表，已有旧库自动通过 `PRAGMA table_info` 补齐新字段）：`rooms`、`peers`、`messages`、`signals`、`rate_limits`。
+- **低写入设计**：
+  - 前端自适应轮询：活跃期 `1.2s` → 静默 `2.5s` / `4s` → 后台 `5s`，切回标签页、网络恢复或发消息时立即唤醒，断网暂停、异常指数退避。
+  - 后端心跳去重写库（状态无变化时每 `6s` 最多写一次 `peers`）与过期清理节流（房间级 `45s` / 全局 `60s`），显著降低 Cloudflare D1 免费额度写入消耗。
+- **API 列表**：`GET /api/health`、`GET /api/room-info`、`POST /api/join`、`POST /api/sync`、`POST /api/messages`、`POST /api/recall`、`POST /api/signal`、`POST /api/leave`、`POST /api/clear`。
 
 ---
 
-## 零构建部署到 Cloudflare Pages（3 步上线）
+## 部署到 Cloudflare Pages（3 步上线）
 
-> 无需 `npm` / `pnpm` / `Vite` 编译，也无需手动执行建表 SQL（首次访问自动建表并兼容旧库自动迁移）。
+> 无需手动执行建表 SQL，首次访问会自动初始化表结构并平滑迁移旧版 D1 数据库。
 
 ### 1. 推送代码到 GitHub
-在 GitHub 新建仓库（如 `little-chat`），将本目录全部文件推送进去。
+将本仓库推送到你的 GitHub 仓库（例如 `little-chat`）。
 
 ### 2. 创建 Cloudflare D1 数据库
-进入 Cloudflare 控制台 → 左侧 **存储和数据库** → **D1 SQL 数据库** → **创建**，取名如 `little-chat-db`（免费额度可用）。
+进入 Cloudflare 控制台 → **存储和数据库** → **D1 SQL 数据库** → **创建**，取名如 `little-chat-db`。
 
 ### 3. 创建 Pages 项目并绑定 D1
-1. 进入 **Workers 和 Pages** → **创建应用程序** → 切换到 **Pages** → **导入现有 Git 存储库**，选择 `little-chat` 仓库。
+1. 进入 **Workers 和 Pages** → **创建应用程序** → 切换到 **Pages** → **导入现有 Git 存储库**，选择 `little-chat`。
 2. **构建配置**：
-   - 框架预设：`无`
-   - 构建命令：**留空**
-   - 构建输出目录：**留空**（保持根目录 `/`）
+   - 构建命令：`npm run build`（若希望 Cloudflare Pages 使用 Bun 锁文件 `bun.lock`，可改为 `bun install --frozen-lockfile && bun --bun run build` 并设置 `SKIP_DEPENDENCY_INSTALL=true`、`BUN_VERSION=1.3`）
+   - 构建输出目录：`dist`
+   - 环境变量：添加 `NODE_VERSION` = `20`
    - 点击 **保存并部署**。
 3. **绑定 D1 数据库（关键）**：
-   - 进入刚创建的 Pages 项目 → **设置** → **绑定** → **添加**：
-     - 类型：**D1 数据库**
-     - 变量名称：**`DB`**（必须为大写 `DB`）
-     - D1 数据库：选择刚创建的 `little-chat-db`
-   - 保存后前往 **部署** 页面，对最新部署点击 `...` → **重试部署** 使绑定生效。
-4. （可选）前往 **自定义域** 绑定自己的域名，打开页面确认顶部无未绑定提示即可开始使用。
+   - 进入 Pages 项目 → **设置** → **绑定** → **添加**：
+     - 类型选择：**D1 数据库**
+     - 变量名称填：**`DB`**（必须为大写 `DB`）
+     - D1 数据库选择刚才创建的 `little-chat-db`
+   - 保存后到 **部署** 页面对最新部署点击 `...` → **重试部署** 使绑定生效。
+4. （可选）前往 **自定义域** 绑定你的域名即可使用。
 
 ---
 
-## 本地调试（可选）
+## 本地开发与测试
 
-若需在本地调试 Pages Functions 与 D1 数据库，可使用 Wrangler CLI（部署本身无需安装）：
+推荐使用 Bun（或 Node.js ≥ 20）：
 
 ```bash
-npx wrangler pages dev . --d1=DB
+# 安装依赖
+bun install
+
+# 启动前端开发服务器
+bun --bun run dev
+
+# 类型检查（前端 vue-tsc + 后端 tsc）
+bun --bun run typecheck
+
+# 生产构建（输出到 dist/）
+bun --bun run build
+
+# 运行全量单元测试与真实 SQLite 接口测试
+bun test
+
+# 使用 Wrangler 在本地联调 Pages Functions + 本地 D1（构建后）
+npx wrangler pages dev dist --d1=DB
 ```
 
 ---
 
-## 使用注意事项
+## 使用说明
 
-- **HTTPS 要求**：浏览器仅在 HTTPS（或 `localhost`）环境下开放 `crypto.subtle`（端到端加密）与 `navigator.mediaDevices`（音视频/屏幕共享）；部署到 Cloudflare Pages 后会自动提供 HTTPS。
-- **严格内网通话**：内置公共 STUN 适用于大多数网络；若双方处于对称型 NAT / 企业防火墙后导致音视频或 P2P 文件无法连通，可在房间右上角 **设置 ⚙️** 中填入自建或第三方 TURN 服务器配置，例如：
+- **HTTPS 要求**：浏览器仅在 HTTPS（或 `localhost`）环境下开放 `crypto.subtle`（端到端加密）与 `navigator.mediaDevices`（语音条、音视频与屏幕共享）；部署到 Cloudflare Pages 后会自动启用 HTTPS。
+- **复杂内网通话**：若双方位于严格对称型 NAT 或企业防火墙后导致音视频 / P2P 无法连通，可在房间右上角 **设置** 中填入自定义 TURN 服务器 JSON 数组，例如：
   ```json
   [{"urls":"turn:your-turn.example.com:3478","username":"user","credential":"password"}]
   ```
-- **WebRTC 规模**：音视频采用 Mesh 点对点架构，最适合 2~6 人的轻量化私密沟通场景。
+- **WebRTC 规模建议**：实时音视频采用 Mesh 点对点架构，最适合 2~6 人的轻量私密沟通。
