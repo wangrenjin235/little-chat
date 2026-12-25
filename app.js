@@ -1,12 +1,15 @@
 /**
- * 轻聊 Chitchat 中文前端主逻辑
- * - 端到端加密（私密房间）
- * - 实时消息增量同步 + 在线成员 + 正在输入提示
- * - Markdown / 代码块 / 图片粘贴与压缩 / 文件收发（大文件自动走 WebRTC P2P）
- * - 音视频通话 & 屏幕共享
+ * Little-Chat 轻聊 前端主逻辑（桌面 + 手机浏览器深度适配版）
+ * - 浏览器端 AES-256-GCM 端到端加密（私密房间）
+ * - 增量同步、在线成员彩色头像、正在输入提示、未读回底浮标
+ * - 手机端 "+" 九宫格工具抽屉、安全区 & 软键盘视口适配
+ * - Markdown / 代码块 / 截图粘贴 / P2P 大文件 / 音视频与投屏
  */
 (() => {
   const $ = (id) => document.getElementById(id);
+
+  const isTouchDevice = () =>
+    window.matchMedia("(max-width: 820px)").matches || "ontouchstart" in window;
 
   // ==================== 状态 ====================
   const state = {
@@ -14,6 +17,10 @@
     nickname: localStorage.getItem("chitchat-nick") || generateRandomNick(),
     theme: localStorage.getItem("chitchat-theme") || "dark",
     soundOn: localStorage.getItem("chitchat-sound") !== "0",
+    enterToSend:
+      localStorage.getItem("chitchat-enter-send") !== null
+        ? localStorage.getItem("chitchat-enter-send") === "1"
+        : !isTouchDevice(),
     roomMode: "private", // 'private' | 'public'
     roomId: "",
     isPrivate: false,
@@ -24,6 +31,7 @@
     seenMsgIds: new Set(),
     seenSignalIds: new Set(),
     peers: [],
+    unreadWhileScrolledUp: 0,
     typingActive: false,
     typingTimer: null,
     syncTimer: null,
@@ -64,6 +72,24 @@
       pwd += chars[arr[i] % chars.length];
     }
     return pwd;
+  }
+
+  function getAvatarColor(name) {
+    const palette = [
+      "#2563eb", "#0891b2", "#059669", "#7c3aed",
+      "#db2777", "#d97706", "#dc2626", "#4f46e5",
+    ];
+    let hash = 0;
+    const str = String(name || "?");
+    for (let i = 0; i < str.length; i++) {
+      hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
+    }
+    return palette[hash % palette.length];
+  }
+
+  function getInitial(name) {
+    const cleaned = String(name || "?").trim();
+    return cleaned ? cleaned.slice(0, 1).toUpperCase() : "?";
   }
 
   function escapeHtml(str) {
@@ -133,11 +159,54 @@
     state.theme = theme;
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("chitchat-theme", theme);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "dark" ? "#0b101b" : "#ffffff");
   }
 
-  function updateSoundUI() {
+  function updateSettingButtons() {
     $("soundToggleBtn").textContent = state.soundOn ? "🔔" : "🔕";
     $("modalSoundBtn").textContent = state.soundOn ? "已开启" : "已静音";
+    $("enterSendToggleBtn").textContent = state.enterToSend ? "已开启" : "已关闭";
+  }
+
+  function updateStatusStripVisibility() {
+    const hasTyping = $("typingIndicator").textContent.trim().length > 0;
+    const hasTransfer = !$("transferStatus").classList.contains("hidden");
+    $("statusStrip").classList.toggle("hidden", !hasTyping && !hasTransfer);
+  }
+
+  function isNearBottom() {
+    const list = $("messageList");
+    return list.scrollHeight - list.scrollTop - list.clientHeight < 96;
+  }
+
+  function scrollToBottom(smooth = false) {
+    const list = $("messageList");
+    list.scrollTo({ top: list.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    state.unreadWhileScrolledUp = 0;
+    $("scrollBottomBtn").classList.add("hidden");
+  }
+
+  function toggleMobileDrawer(forceState) {
+    const drawer = $("mobileDrawer");
+    const btn = $("mobileToolsBtn");
+    const willOpen = typeof forceState === "boolean" ? forceState : drawer.classList.contains("hidden");
+    drawer.classList.toggle("hidden", !willOpen);
+    btn.classList.toggle("open", willOpen);
+    if (willOpen) {
+      $("messageInput").blur();
+      setTimeout(() => {
+        if (isNearBottom()) scrollToBottom(false);
+      }, 60);
+    }
+  }
+
+  function togglePeersDrawer(forceState) {
+    const sidebar = $("peersSidebar");
+    const backdrop = $("sidebarBackdrop");
+    const willOpen = typeof forceState === "boolean" ? forceState : !sidebar.classList.contains("open");
+    sidebar.classList.toggle("open", willOpen);
+    backdrop.classList.toggle("hidden", !willOpen);
   }
 
   // 安全轻量 Markdown + 代码块渲染
@@ -145,7 +214,6 @@
     const codeBlocks = [];
     let text = String(rawText || "");
 
-    // 先抽取围栏代码块，避免内部被行内规则破坏
     text = text.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       codeBlocks.push({ lang: lang || "code", code: code.replace(/\n$/, "") });
@@ -153,20 +221,15 @@
     });
 
     text = escapeHtml(text);
-    // 行内代码
     text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-    // 粗体与斜体
     text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     text = text.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
-    // 自动链接
     text = text.replace(
       /(https?:\/\/[^\s<]+)/g,
       '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'
     );
-    // 换行
     text = text.replace(/\n/g, "<br>");
 
-    // 还原代码块
     text = text.replace(/@@CODEBLOCK_(\d+)@@/g, (_, i) => {
       const blk = codeBlocks[Number(i)];
       const safeCode = escapeHtml(blk.code);
@@ -197,7 +260,7 @@
     return data;
   }
 
-  // ==================== 最近房间记录 ====================
+  // ==================== 最近房间 & 大厅逻辑 ====================
   function getRecentRooms() {
     try {
       return JSON.parse(localStorage.getItem("chitchat-recent") || "[]");
@@ -239,9 +302,15 @@
 
   function setLobbyMode(mode) {
     state.roomMode = mode;
-    $("modePrivateBtn").classList.toggle("active", mode === "private");
-    $("modePublicBtn").classList.toggle("active", mode === "public");
-    $("passwordGroup").classList.toggle("hidden", mode !== "private");
+    const isPriv = mode === "private";
+    $("modePrivateBtn").classList.toggle("active", isPriv);
+    $("modePublicBtn").classList.toggle("active", !isPriv);
+    $("modePrivateBtn").setAttribute("aria-selected", String(isPriv));
+    $("modePublicBtn").setAttribute("aria-selected", String(!isPriv));
+    $("passwordGroup").classList.toggle("hidden", !isPriv);
+    $("modeDesc").textContent = isPriv
+      ? "需凭密码进入，消息与图片在本地加密后再传输，服务端仅存密文。"
+      : "无需密码，任何人凭房间链接即可加入，适合快速临时交流。";
     $("lobbyError").classList.add("hidden");
   }
 
@@ -258,7 +327,7 @@
         const info = await api(`room-info?roomId=${encodeURIComponent(cleaned)}`);
         if (info.exists) {
           const kind = info.isPrivate ? "私密加密房间" : "公开房间";
-          $("roomDetectHint").textContent = `检测到已有${kind}（当前 ${info.onlineCount} 人在线）`;
+          $("roomDetectHint").textContent = `✓ 检测到已有${kind}（当前 ${info.onlineCount} 人在线）`;
           setLobbyMode(info.isPrivate ? "private" : "public");
         } else {
           $("roomDetectHint").textContent = "新房间，进入后将自动创建";
@@ -266,7 +335,20 @@
       } catch {
         $("roomDetectHint").textContent = "";
       }
-    }, 350);
+    }, 320);
+  }
+
+  function openInviteModal() {
+    const url = new URL(location.href);
+    url.searchParams.set("room", state.roomId);
+    if (state.isPrivate) url.searchParams.set("private", "1");
+    else url.searchParams.delete("private");
+    $("inviteUrlField").value = url.toString();
+    $("invitePwdRow").classList.toggle("hidden", !state.isPrivate);
+    if (state.isPrivate) {
+      $("invitePwdPreview").textContent = state.password;
+    }
+    $("inviteModal").classList.remove("hidden");
   }
 
   // ==================== 加入 / 离开房间 ====================
@@ -294,7 +376,7 @@
 
     const btn = $("joinSubmitBtn");
     btn.disabled = true;
-    btn.textContent = isPrivate ? "正在本地生成加密密钥并进入..." : "正在进入房间...";
+    btn.textContent = isPrivate ? "正在本地派生密钥..." : "正在进入房间...";
 
     try {
       let passCheck = "";
@@ -322,12 +404,12 @@
       state.lastMsgId = 0;
       state.seenMsgIds.clear();
       state.seenSignalIds.clear();
+      state.unreadWhileScrolledUp = 0;
       state.inRoom = true;
 
       localStorage.setItem("chitchat-nick", nickname);
       saveRecentRoom(res.roomId, res.isPrivate);
 
-      // 更新地址栏便于刷新或分享
       const nextUrl = new URL(location.href);
       nextUrl.searchParams.set("room", res.roomId);
       if (res.isPrivate) nextUrl.searchParams.set("private", "1");
@@ -346,15 +428,20 @@
     }
   }
 
+  function updateRoomSubtitle(onlineCount) {
+    const modeLabel = state.isPrivate ? "端到端加密" : "公开房间";
+    $("roomSubtitle").textContent = `${modeLabel} · ${onlineCount} 人在线`;
+  }
+
   function enterRoomUI(joinData) {
     $("lobbyScreen").classList.add("hidden");
     $("roomScreen").classList.remove("hidden");
     $("roomTitle").textContent = state.roomId;
     $("roomLockIcon").textContent = state.isPrivate ? "🔒" : "🌐";
-    $("roomSubtitle").textContent = state.isPrivate
-      ? "端到端 AES-256-GCM 加密 · 24h 自动焚毁"
-      : "公开房间 · 消息 24h 自动焚毁";
     $("selfNickDisplay").textContent = state.nickname;
+    $("incomingCallBar").classList.add("hidden");
+    $("scrollBottomBtn").classList.add("hidden");
+    toggleMobileDrawer(false);
     setConnState(true);
 
     $("messageList").innerHTML = "";
@@ -362,11 +449,14 @@
     initRTC();
 
     if (joinData.messages && joinData.messages.length > 0) {
-      appendServerMessages(joinData.messages, false);
+      appendServerMessages(joinData.messages, false).then(() => scrollToBottom(false));
     } else {
       renderEmptyHint();
     }
-    $("messageInput").focus();
+
+    if (!isTouchDevice()) {
+      $("messageInput").focus();
+    }
   }
 
   function renderEmptyHint() {
@@ -374,14 +464,19 @@
     $("messageList").innerHTML = `
       <div class="empty-chat" id="emptyChatHint">
         <div class="empty-icon">${state.isPrivate ? "🔐" : "💬"}</div>
-        <div><strong>已进入房间「${escapeHtml(state.roomId)}」</strong></div>
-        <p>点击顶部「🔗 邀请」复制链接发给好友即可开始聊天。<br>支持直接粘贴截图、传文件、语音/视频与屏幕共享。</p>
+        <strong>已进入房间「${escapeHtml(state.roomId)}」</strong>
+        <p>${state.isPrivate ? "本房间所有消息均经本地 AES-256 端到端加密，24 小时自动焚毁。" : "分享链接给好友，手机或电脑打开即聊。"}</p>
+        <button type="button" class="btn-primary" id="emptyInviteBtn">🔗 复制邀请链接给好友</button>
       </div>`;
+    const btn = $("emptyInviteBtn");
+    if (btn) btn.addEventListener("click", openInviteModal);
   }
 
   async function leaveRoom() {
     state.inRoom = false;
     clearTimeout(state.syncTimer);
+    togglePeersDrawer(false);
+    toggleMobileDrawer(false);
     if (rtc) {
       await rtc.hangup();
       rtc = null;
@@ -392,13 +487,13 @@
     $("roomScreen").classList.add("hidden");
     $("lobbyScreen").classList.remove("hidden");
     $("callDock").classList.add("hidden");
-    $("peersSidebar").classList.remove("open");
+    $("incomingCallBar").classList.add("hidden");
   }
 
   function setConnState(online) {
     const badge = $("connBadge");
     badge.classList.toggle("offline", !online);
-    $("connText").textContent = online ? "已连接" : "重连中...";
+    $("connText").textContent = online ? "已连接" : "重连中";
   }
 
   // ==================== 消息解码与渲染 ====================
@@ -407,8 +502,9 @@
     const empty = $("emptyChatHint");
     if (empty && rows.length > 0) empty.remove();
 
-    const shouldScroll = list.scrollHeight - list.scrollTop - list.clientHeight < 120;
+    const wasNearBottom = isNearBottom();
     let hasOtherNewMsg = false;
+    let addedOtherCount = 0;
 
     for (const row of rows) {
       if (row.id > state.lastMsgId) state.lastMsgId = row.id;
@@ -427,7 +523,10 @@
       }
 
       const isMe = row.peer_id === state.peerId;
-      if (!isMe && row.msg_type !== "system") hasOtherNewMsg = true;
+      if (!isMe && row.msg_type !== "system") {
+        hasOtherNewMsg = true;
+        addedOtherCount++;
+      }
 
       renderMessageItem({
         isMe,
@@ -439,8 +538,13 @@
     }
 
     if (notifySound && hasOtherNewMsg) playChime();
-    if (shouldScroll || rows.some((r) => r.peer_id === state.peerId)) {
-      list.scrollTop = list.scrollHeight;
+
+    if (wasNearBottom || rows.some((r) => r.peer_id === state.peerId)) {
+      scrollToBottom(false);
+    } else if (addedOtherCount > 0) {
+      state.unreadWhileScrolledUp += addedOtherCount;
+      $("scrollBottomText").textContent = `${state.unreadWhileScrolledUp} 条新消息`;
+      $("scrollBottomBtn").classList.remove("hidden");
     }
   }
 
@@ -461,6 +565,8 @@
     row.className = `msg-row ${isMe ? "is-me" : ""}`.trim();
 
     let innerHtml = "";
+    let copyRaw = "";
+
     if (msgType === "file" && content.dataUrl) {
       if (content.mime && content.mime.startsWith("image/")) {
         innerHtml = `<img class="msg-image" src="${escapeHtml(content.dataUrl)}" alt="${escapeHtml(content.name || "图片")}" data-preview="${escapeHtml(content.dataUrl)}" data-name="${escapeHtml(content.name || "image.png")}" />`;
@@ -476,18 +582,32 @@
           </div>`;
       }
     } else {
-      innerHtml = renderMarkdown(content.text || "");
+      copyRaw = content.text || "";
+      innerHtml = renderMarkdown(copyRaw);
     }
 
+    const avatarBg = getAvatarColor(senderName);
+    const initial = escapeHtml(getInitial(senderName));
+
     row.innerHTML = `
-      <div class="msg-meta">
-        <span class="msg-sender">${escapeHtml(senderName)}${isMe ? " (我)" : ""}</span>
-        <span>${formatTime(createdAt || Date.now())}</span>
+      <div class="msg-avatar" style="background:${avatarBg}" aria-hidden="true">${initial}</div>
+      <div class="msg-col">
+        <div class="msg-meta">
+          <span class="msg-sender">${escapeHtml(senderName)}${isMe ? " (我)" : ""}</span>
+          <span>${formatTime(createdAt || Date.now())}</span>
+        </div>
+        <div class="msg-bubble-wrap">
+          <div class="msg-bubble">${innerHtml}</div>
+          ${copyRaw ? '<button type="button" class="msg-copy-btn" title="复制文本" aria-label="复制文本">📋</button>' : ""}
+        </div>
       </div>
-      <div class="msg-bubble">${innerHtml}</div>
     `;
 
-    // 绑定代码块复制与图片放大
+    if (copyRaw) {
+      const cpBtn = row.querySelector(".msg-copy-btn");
+      if (cpBtn) cpBtn.addEventListener("click", () => copyText(copyRaw, "消息文本"));
+    }
+
     row.querySelectorAll("[data-code-copy]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const code = btn.closest(".code-block-wrap").querySelector("code").textContent;
@@ -547,6 +667,7 @@
     } catch (err) {
       showToast(`发送失败: ${err.message}`);
       input.value = text;
+      autoResizeTextarea();
     }
   }
 
@@ -555,7 +676,6 @@
       const reader = new FileReader();
       reader.onerror = () => reject(new Error("读取图片失败"));
       reader.onload = () => {
-        // GIF 保留原图（<=1.4MB）
         if (file.type === "image/gif" && file.size <= 1.4 * 1024 * 1024) {
           resolve(reader.result);
           return;
@@ -585,8 +705,8 @@
 
   async function handleFileUpload(file) {
     if (!file) return;
+    toggleMobileDrawer(false);
 
-    // 1. 图片优先压缩后走加密聊天消息（支持直接预览 & 24h 内刷新可见）
     if (file.type && file.type.startsWith("image/") && file.size <= 12 * 1024 * 1024) {
       try {
         showToast("正在加密发送图片...");
@@ -606,7 +726,6 @@
       return;
     }
 
-    // 2. 普通文件 <= 1.5MB 直接走加密消息通道
     if (file.size <= 1.5 * 1024 * 1024) {
       const reader = new FileReader();
       reader.onload = async () => {
@@ -626,7 +745,6 @@
       return;
     }
 
-    // 3. 大文件 > 1.5MB 自动走 WebRTC P2P 点对点直传
     const remotePeers = state.peers.filter((p) => p.peer_id !== state.peerId).map((p) => p.peer_id);
     if (!remotePeers.length) {
       showToast("超过 1.5MB 的大文件需走 P2P 直传，请等待对方在线后再发送");
@@ -640,32 +758,45 @@
         msgType: "system",
         content: { text: `已发起 P2P 大文件传输：${file.name} (${formatSize(file.size)})` },
       });
+      scrollToBottom(true);
     } catch (err) {
       showToast(err.message);
     }
   }
 
-  // ==================== 在线成员与心跳同步 ====================
+  // ==================== 在线成员与常驻通话提醒 ====================
   function renderPeers(peers) {
     state.peers = peers;
     const count = peers.length || 1;
     $("onlineCountBadge").textContent = String(count);
     $("sidebarOnlineCount").textContent = String(count);
+    updateRoomSubtitle(count);
 
     $("peersList").innerHTML = peers
       .map((p) => {
         const isMe = p.peer_id === state.peerId;
         const tags = [];
         if (isMe) tags.push('<span class="peer-tag">我</span>');
-        if (p.in_call) tags.push('<span class="peer-tag">通话中</span>');
+        if (p.in_call) tags.push('<span class="peer-tag call">通话中</span>');
         return `
           <div class="peer-item">
-            <span class="peer-dot"></span>
+            <span class="peer-avatar" style="background:${getAvatarColor(p.nickname)}">${escapeHtml(getInitial(p.nickname))}</span>
             <span class="peer-name">${escapeHtml(p.nickname)}</span>
             ${tags.join("")}
           </div>`;
       })
       .join("");
+
+    // 若房间有其他成员正在通话且自己未加入，展示常驻加入条
+    const callers = peers.filter((p) => p.peer_id !== state.peerId && p.in_call);
+    const bar = $("incomingCallBar");
+    if (callers.length > 0 && !(rtc && rtc.inCall)) {
+      const names = callers.map((c) => c.nickname).slice(0, 2).join("、");
+      $("incomingCallText").textContent = `${names}${callers.length > 2 ? " 等" : ""} 正在通话中`;
+      bar.classList.remove("hidden");
+    } else {
+      bar.classList.add("hidden");
+    }
 
     // 正在输入提示
     const now = Date.now();
@@ -675,6 +806,7 @@
 
     $("typingIndicator").textContent =
       typers.length > 0 ? `${typers.join("、")} 正在输入...` : "";
+    updateStatusStripVisibility();
   }
 
   function startSyncLoop() {
@@ -742,13 +874,13 @@
       },
       onLocalStream: (stream, mode) => {
         $("callDock").classList.remove("hidden");
+        $("incomingCallBar").classList.add("hidden");
         const modeText = mode === "screen" ? "屏幕共享中" : mode === "video" ? "视频通话中" : "语音通话中";
-        $("callStatusText").textContent = `${modeText}（其他成员点顶部语音/视频即可加入）`;
+        $("callStatusText").textContent = `${modeText}（其他成员可直接加入）`;
         upsertVideoTile("local", `${state.nickname} (我)`, stream, true);
       },
       onRemoteStream: (peerId, stream) => {
-        const name = rtc.getPeerName(peerId);
-        upsertVideoTile(peerId, name, stream, false);
+        upsertVideoTile(peerId, rtc.getPeerName(peerId), stream, false);
       },
       onRemoteLeave: (peerId) => {
         const tile = document.getElementById(`vtile-${peerId}`);
@@ -770,6 +902,7 @@
           el.classList.remove("hidden");
           el.textContent = msg;
         }
+        updateStatusStripVisibility();
       },
       onFileReceived: (f) => {
         playChime();
@@ -786,7 +919,7 @@
           },
           createdAt: Date.now(),
         });
-        $("messageList").scrollTop = $("messageList").scrollHeight;
+        scrollToBottom(true);
         showToast(`✓ 收到来自 ${f.senderName} 的 P2P 文件：${f.name}`);
       },
       onToast: showToast,
@@ -812,16 +945,15 @@
   function autoResizeTextarea() {
     const el = $("messageInput");
     el.style.height = "auto";
-    el.style.height = Math.min(140, el.scrollHeight) + "px";
+    el.style.height = Math.min(120, el.scrollHeight) + "px";
   }
 
   function bindEvents() {
-    // 主题切换
     const toggleTheme = () => applyTheme(state.theme === "dark" ? "light" : "dark");
     $("lobbyThemeBtn").addEventListener("click", toggleTheme);
     $("roomThemeBtn").addEventListener("click", toggleTheme);
 
-    // 大厅交互
+    // 大厅
     $("randomNickBtn").addEventListener("click", () => {
       $("nicknameInput").value = generateRandomNick();
     });
@@ -852,30 +984,22 @@
 
     $("joinForm").addEventListener("submit", joinRoom);
 
-    // 房间顶部按钮
+    // 房间顶栏
     $("leaveRoomBtn").addEventListener("click", leaveRoom);
-
-    $("copyInviteBtn").addEventListener("click", () => {
-      const url = new URL(location.href);
-      url.searchParams.set("room", state.roomId);
-      if (state.isPrivate) url.searchParams.set("private", "1");
-      else url.searchParams.delete("private");
-      $("inviteUrlField").value = url.toString();
-      $("invitePwdRow").classList.toggle("hidden", !state.isPrivate);
-      $("inviteModal").classList.remove("hidden");
-    });
+    $("copyInviteBtn").addEventListener("click", openInviteModal);
+    $("roomTitleClickable").addEventListener("click", openInviteModal);
 
     $("copyUrlOnlyBtn").addEventListener("click", () => {
       copyText($("inviteUrlField").value, "邀请链接");
     });
-
     $("copyUrlAndPwdBtn").addEventListener("click", () => {
       const text = `来「Little-Chat 轻聊」房间和我聊天吧：\n链接：${$("inviteUrlField").value}\n房间名：${state.roomId}\n房间密码：${state.password}`;
       copyText(text, "邀请链接与密码");
     });
 
-    // 通话与投屏
+    // 通话与投屏（桌面按钮 + 手机抽屉按钮 + 常驻加入条）
     const startCallMode = async (mode) => {
+      toggleMobileDrawer(false);
       try {
         await rtc.startCall(mode);
       } catch (err) {
@@ -885,6 +1009,11 @@
     $("audioCallBtn").addEventListener("click", () => startCallMode("audio"));
     $("videoCallBtn").addEventListener("click", () => startCallMode("video"));
     $("screenShareBtn").addEventListener("click", () => startCallMode("screen"));
+    $("mAudioCallBtn").addEventListener("click", () => startCallMode("audio"));
+    $("mVideoCallBtn").addEventListener("click", () => startCallMode("video"));
+    $("mScreenShareBtn").addEventListener("click", () => startCallMode("screen"));
+    $("joinAudioCallBarBtn").addEventListener("click", () => startCallMode("audio"));
+    $("joinVideoCallBarBtn").addEventListener("click", () => startCallMode("video"));
 
     $("muteAudioBtn").addEventListener("click", () => {
       const muted = rtc.toggleMuteAudio();
@@ -893,28 +1022,33 @@
     });
     $("toggleCamBtn").addEventListener("click", () => {
       const off = rtc.toggleCamera();
-      $("toggleCamBtn").textContent = off ? "📷 开摄像头" : "📷 关摄像头";
+      $("toggleCamBtn").textContent = off ? "📷 开摄像头" : "📷 摄像头";
       $("toggleCamBtn").classList.toggle("off", off);
     });
     $("switchScreenBtn").addEventListener("click", () => startCallMode("screen"));
     $("hangupBtn").addEventListener("click", () => rtc.hangup());
 
-    // 侧边栏 & 设置
-    $("togglePeersBtn").addEventListener("click", () => {
-      $("peersSidebar").classList.toggle("open");
-    });
-    $("closePeersBtn").addEventListener("click", () => {
-      $("peersSidebar").classList.remove("open");
-    });
+    // 在线成员抽屉 & 遮罩
+    $("togglePeersBtn").addEventListener("click", () => togglePeersDrawer());
+    $("closePeersBtn").addEventListener("click", () => togglePeersDrawer(false));
+    $("sidebarBackdrop").addEventListener("click", () => togglePeersDrawer(false));
 
+    // 声音与回车设置
     const toggleSound = () => {
       state.soundOn = !state.soundOn;
       localStorage.setItem("chitchat-sound", state.soundOn ? "1" : "0");
-      updateSoundUI();
+      updateSettingButtons();
       showToast(state.soundOn ? "已开启消息提示音" : "已关闭消息提示音");
     };
     $("soundToggleBtn").addEventListener("click", toggleSound);
     $("modalSoundBtn").addEventListener("click", toggleSound);
+
+    $("enterSendToggleBtn").addEventListener("click", () => {
+      state.enterToSend = !state.enterToSend;
+      localStorage.setItem("chitchat-enter-send", state.enterToSend ? "1" : "0");
+      updateSettingButtons();
+      showToast(state.enterToSend ? "已开启按 Enter 发送" : "已切换为 Enter 换行、点按钮发送");
+    });
 
     $("settingsBtn").addEventListener("click", () => {
       $("customIceInput").value = localStorage.getItem("chitchat-ice-servers") || "";
@@ -954,6 +1088,7 @@
         await api("clear", { roomId: state.roomId, passCheck: state.passCheck });
         $("messageList").innerHTML = "";
         state.seenMsgIds.clear();
+        togglePeersDrawer(false);
         renderEmptyHint();
         showToast("🔥 房间历史记录已焚毁");
       } catch (err) {
@@ -973,8 +1108,26 @@
       });
     });
 
-    // 消息输入与发送
+    // 消息列表滚动监控（显示/隐藏“回到最新”）
+    $("messageList").addEventListener("scroll", () => {
+      if (isNearBottom()) {
+        state.unreadWhileScrolledUp = 0;
+        $("scrollBottomBtn").classList.add("hidden");
+      } else if (state.unreadWhileScrolledUp === 0) {
+        $("scrollBottomText").textContent = "回到最新";
+        $("scrollBottomBtn").classList.remove("hidden");
+      }
+    });
+    $("scrollBottomBtn").addEventListener("click", () => scrollToBottom(true));
+
+    // 手机 "+" 功能抽屉
+    $("mobileToolsBtn").addEventListener("click", () => toggleMobileDrawer());
+
     const msgInput = $("messageInput");
+    msgInput.addEventListener("focus", () => {
+      toggleMobileDrawer(false);
+    });
+
     msgInput.addEventListener("input", () => {
       autoResizeTextarea();
       state.typingActive = msgInput.value.trim().length > 0;
@@ -985,13 +1138,12 @@
     });
 
     msgInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (state.enterToSend && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         sendTextMessage();
       }
     });
 
-    // 粘贴截图直接发送
     msgInput.addEventListener("paste", (e) => {
       const items = e.clipboardData?.items;
       if (!items) return;
@@ -1005,7 +1157,6 @@
       }
     });
 
-    // 拖拽文件/图片到输入区
     const composer = $("composer");
     composer.addEventListener("dragover", (e) => {
       e.preventDefault();
@@ -1019,9 +1170,22 @@
       if (file) handleFileUpload(file);
     });
 
+    const insertCodeSnippet = () => {
+      toggleMobileDrawer(false);
+      const val = msgInput.value;
+      msgInput.value = `${val}${val ? "\n" : ""}\`\`\`\n在这里粘贴代码\n\`\`\``;
+      autoResizeTextarea();
+      msgInput.focus();
+    };
+
     $("sendBtn").addEventListener("click", sendTextMessage);
     $("pickImageBtn").addEventListener("click", () => $("imageInput").click());
     $("pickFileBtn").addEventListener("click", () => $("fileInput").click());
+    $("mPickImageBtn").addEventListener("click", () => $("imageInput").click());
+    $("mPickFileBtn").addEventListener("click", () => $("fileInput").click());
+    $("insertCodeBtn").addEventListener("click", insertCodeSnippet);
+    $("mInsertCodeBtn").addEventListener("click", insertCodeSnippet);
+
     $("imageInput").addEventListener("change", (e) => {
       handleFileUpload(e.target.files?.[0]);
       e.target.value = "";
@@ -1031,14 +1195,15 @@
       e.target.value = "";
     });
 
-    $("insertCodeBtn").addEventListener("click", () => {
-      const val = msgInput.value;
-      msgInput.value = `${val}${val ? "\n" : ""}\`\`\`\n在这里粘贴代码\n\`\`\``;
-      autoResizeTextarea();
-      msgInput.focus();
-    });
+    // 手机软键盘弹出时同步视口高度，保持最新消息可见
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", () => {
+        if (state.inRoom && isNearBottom()) {
+          setTimeout(() => scrollToBottom(false), 60);
+        }
+      });
+    }
 
-    // 关闭页面时通知离线
     window.addEventListener("beforeunload", () => {
       if (state.inRoom && navigator.sendBeacon) {
         navigator.sendBeacon(
@@ -1054,31 +1219,37 @@
   // ==================== 启动初始化 ====================
   async function init() {
     applyTheme(state.theme);
-    updateSoundUI();
+    updateSettingButtons();
     $("nicknameInput").value = state.nickname;
     renderRecentRooms();
     bindEvents();
 
-    // 解析分享链接里的房间参数
     const params = new URLSearchParams(location.search);
     const paramRoom = params.get("room");
     const paramPriv = params.get("private");
     if (paramRoom) {
       $("roomInput").value = paramRoom;
-      setLobbyMode(paramPriv === "1" ? "private" : "public");
+      const isPriv = paramPriv === "1";
+      setLobbyMode(isPriv ? "private" : "public");
+      $("lobbyHero").classList.add("hidden");
+      $("inviteLandingBanner").classList.remove("hidden");
+      $("inviteLandingTitle").textContent = `好友邀请你加入房间「${paramRoom}」`;
+      $("inviteLandingSub").textContent = isPriv
+        ? "这是私密加密房间，确认昵称并输入密码即可进入"
+        : "确认昵称后点击下方按钮即可立即开聊";
+      $("joinSubmitBtn").textContent = "立即加入聊天 →";
       checkRoomInfo(paramRoom);
     } else {
       $("roomInput").value = generateRandomRoom();
     }
 
-    // 检查后端 D1 是否已正确绑定
     try {
       const health = await api("health");
       if (!health.dbBound) {
         $("setupBanner").classList.remove("hidden");
       }
     } catch {
-      // 本地 file:// 打开时忽略
+      // 本地 file:// 预览时忽略
     }
   }
 
